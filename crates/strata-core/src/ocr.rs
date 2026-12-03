@@ -32,12 +32,54 @@ pub struct OcrTextLine {
     /// Page space, points.
     pub bbox: RectF,
     pub text: String,
+    /// Set vertically (Japanese), as the line reads upright; see `turn`.
     pub vertical: bool,
     pub block: Option<u32>,
     /// The engine's class of the line ("Main", "Title", "Caption", "Note",
     /// "InlineNote", "Advert"); absent in older caches.
     #[serde(default)]
     pub kind: Option<String>,
+    /// How the line is turned on the page, in degrees clockwise from upright (a page
+    /// read turned, `strata_ocr::OcrLine::turn`): a horizontal line runs down the page
+    /// at 90, is upside down at 180 and runs up at 270.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turn: u16,
+}
+
+fn is_zero(v: &u16) -> bool {
+    *v == 0
+}
+
+impl OcrTextLine {
+    /// The way the text runs on the page: a unit step along x or y (y down).
+    fn advance(&self) -> (f32, f32) {
+        match (self.vertical, self.turn) {
+            (false, 90) | (true, 0) => (0.0, 1.0),
+            (false, 180) | (true, 90) => (-1.0, 0.0),
+            (false, 270) | (true, 180) => (0.0, -1.0),
+            (true, 270) => (1.0, 0.0),
+            (true, _) => (0.0, 1.0),
+            (false, _) => (1.0, 0.0),
+        }
+    }
+
+    /// The thickness of the line's box across its text: the size of its type.
+    fn thickness(&self) -> f32 {
+        if self.advance().0 != 0.0 { self.bbox.height() } else { self.bbox.width() }
+    }
+
+    /// The box turned back with its text, as it lies on the page set upright (turned
+    /// about the origin, not moved back onto the page: for comparing the lines of one
+    /// block).
+    fn upright(&self) -> RectF {
+        let b = self.bbox;
+        match self.turn {
+            90 => RectF { x0: b.y0, y0: -b.x1, x1: b.y1, y1: -b.x0 },
+            180 => RectF { x0: -b.x1, y0: -b.y1, x1: -b.x0, y1: -b.y0 },
+            270 => RectF { x0: -b.y1, y0: b.x0, x1: -b.y0, y1: b.x1 },
+            _ => b,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,18 +121,24 @@ fn japanese_stops(t: &str) -> Vec<char> {
         .collect()
 }
 
-/// Evenly spaced character boxes along an OCR line (the engines report lines only).
+/// Evenly spaced character boxes along an OCR line (the engines report lines only),
+/// in the order the text runs.
 fn char_boxes(l: &OcrTextLine) -> Vec<(char, RectF)> {
     let chars: Vec<char> = l.text.chars().collect();
     let n = chars.len().max(1) as f32;
     let b = l.bbox;
+    let (ax, ay) = l.advance();
     chars
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
             let (i0, i1) = (i as f32 / n, (i + 1) as f32 / n);
-            let r = if l.vertical {
+            let r = if ay > 0.0 {
                 RectF { x0: b.x0, x1: b.x1, y0: b.y0 + b.height() * i0, y1: b.y0 + b.height() * i1 }
+            } else if ay < 0.0 {
+                RectF { x0: b.x0, x1: b.x1, y0: b.y1 - b.height() * i1, y1: b.y1 - b.height() * i0 }
+            } else if ax < 0.0 {
+                RectF { x0: b.x1 - b.width() * i1, x1: b.x1 - b.width() * i0, y0: b.y0, y1: b.y1 }
             } else {
                 RectF { x0: b.x0 + b.width() * i0, x1: b.x0 + b.width() * i1, y0: b.y0, y1: b.y1 }
             };
@@ -139,10 +187,10 @@ impl PageOcr {
                 let lines: Vec<TextLine> = ls
                     .iter()
                     .map(|l| {
-                        let size = if l.vertical { l.bbox.width() } else { l.bbox.height() } * 0.85;
+                        let size = l.thickness() * 0.85;
                         TextLine {
                             bbox: l.bbox,
-                            vertical: l.vertical,
+                            vertical: l.vertical && l.turn == 0,
                             chars: char_boxes(l)
                                 .into_iter()
                                 .map(|(c, r)| TextChar { c, quad: quad(r), origin: [r.x0, r.y1], size, font: u16::MAX, argb: 0xff000000 })
@@ -172,21 +220,23 @@ impl PageOcr {
         let mut out = Vec::new();
         for ls in self.blocks(figures) {
             let vertical = ls.iter().all(|l| l.vertical);
-            if vertical && split_columns {
+            if vertical && split_columns && ls.iter().all(|l| l.turn == 0) {
                 out.extend(ls.into_iter().map(|l| vec![l]));
                 continue;
             }
-            let bb = ls.iter().skip(1).fold(ls[0].bbox, |a, l| a.union(&l.bbox));
+            // (Lines compared as they lie on the page set upright: a page read turned.)
+            let bb = ls.iter().skip(1).fold(ls[0].upright(), |a, l| a.union(&l.upright()));
             let mut cur: Vec<&OcrTextLine> = Vec::new();
             for l in ls {
                 // (A wide gap parts paragraphs too: the engine's block can hold a
                 // journal's masthead and an abstract far below it.)
+                let u = l.upright();
                 let (indented, prev_short, gap) = if vertical {
-                    let size = l.bbox.width().max(1.0);
-                    (l.bbox.y0 - bb.y0 > size * 0.6, cur.last().is_some_and(|p| p.bbox.y1 < bb.y1 - size * 1.5), cur.last().is_some_and(|p| p.bbox.x0 - l.bbox.x1 > size * 1.5))
+                    let size = u.width().max(1.0);
+                    (u.y0 - bb.y0 > size * 0.6, cur.last().is_some_and(|p| p.upright().y1 < bb.y1 - size * 1.5), cur.last().is_some_and(|p| p.upright().x0 - u.x1 > size * 1.5))
                 } else {
-                    let size = l.bbox.height().max(1.0);
-                    (l.bbox.x0 - bb.x0 > size * 0.7, cur.last().is_some_and(|p| p.bbox.x1 < bb.x1 - size * 1.5), cur.last().is_some_and(|p| l.bbox.y0 - p.bbox.y1 > size * 1.5))
+                    let size = u.height().max(1.0);
+                    (u.x0 - bb.x0 > size * 0.7, cur.last().is_some_and(|p| p.upright().x1 < bb.x1 - size * 1.5), cur.last().is_some_and(|p| u.y0 - p.upright().y1 > size * 1.5))
                 };
                 if !cur.is_empty() && (indented || prev_short || gap) {
                     out.push(std::mem::take(&mut cur));
@@ -247,7 +297,7 @@ impl PageOcr {
                 }
                 !l.vertical && all >= 4 && ascii * 10 >= all * 7
             };
-            (if l.vertical { l.bbox.width() } else { l.bbox.height() }) * if latin { 0.78 } else { 0.85 }
+            l.thickness() * if latin { 0.78 } else { 0.85 }
         };
         let mut out: HashMap<*const OcrTextLine, f32> = self.lines.iter().map(|l| (l as *const _, raw(l))).collect();
         // (Headings apart from the running text of their block: two lines of one
@@ -283,14 +333,16 @@ impl PageOcr {
                     .iter()
                     .enumerate()
                     .map(|(i, l)| {
-                        let size = sizes.get(&(*l as *const OcrTextLine)).copied().unwrap_or(l.bbox.height() * 0.85);
+                        let size = sizes.get(&(*l as *const OcrTextLine)).copied().unwrap_or(l.thickness() * 0.85);
                         // Hyphenated line break in Latin text: join like MuPDF's dehyphenation.
                         let next_lower = ls.get(i + 1).and_then(|n| n.text.chars().next()).is_some_and(|c| c.is_lowercase());
                         let joined = i + 1 < n && l.text.ends_with('-') && next_lower;
+                        // (A turned line is turned text to the reflow, as in a text layer.)
+                        let (dx, dy) = l.advance();
                         RichLine {
                             bbox: l.bbox,
-                            vertical: l.vertical,
-                            dir: if l.vertical { [0.0, 1.0] } else { [1.0, 0.0] },
+                            vertical: l.vertical && l.turn == 0,
+                            dir: [dx, dy],
                             joined,
                             chars: char_boxes(l).into_iter().zip(japanese_stops(&l.text)).map(|((_, bbox), c)| RichChar { c, bbox, size, font: u16::MAX, bold: false, argb: 0xff000000 }).collect(),
                         }
@@ -458,7 +510,7 @@ pub(crate) fn ocr_page(eng: &Engine, page: u32, ocr: &dyn OcrEngine, dpi: f32) -
         forced: false,
         engine: ocr.name().to_string(),
         vertical: res.vertical,
-        lines: res.lines.into_iter().map(|l| OcrTextLine { bbox: to_pt(l.bbox), text: l.text, vertical: l.vertical, block: l.block.map(|b| b as u32), kind: Some(format!("{:?}", l.kind)) }).collect(),
+        lines: res.lines.into_iter().map(|l| OcrTextLine { bbox: to_pt(l.bbox), text: l.text, vertical: l.vertical, block: l.block.map(|b| b as u32), kind: Some(format!("{:?}", l.kind)), turn: l.turn }).collect(),
         regions: res.regions.into_iter().map(|r| OcrRegionInfo { bbox: to_pt(r.bbox), kind: format!("{:?}", r.kind) }).collect(),
     })
 }
@@ -589,28 +641,27 @@ fn text_layer(o: &PageOcr, inv: &mupdf::Matrix) -> String {
         if text.trim().is_empty() {
             continue;
         }
+        // A horizontal font, turned the way the text runs. A vertical line runs down
+        // the column with the glyph tops facing right: readers then extract one line
+        // per column (a vertical-mode font yields one line per glyph in MuPDF). The
+        // font has no widths (/W): every glyph advances 1 em (/DW 1000) in any
+        // reader, Latin letters too, so the line is scaled to its box by count.
         let b = l.bbox;
-        let (e1x, e1y) = apply_vec(inv, 1.0, 0.0);
-        let (e2x, e2y) = apply_vec(inv, 0.0, -1.0);
-        let (font, a, bb, c, d, (ox, oy)) = if l.vertical {
-            // Horizontal font rotated 90° clockwise: the baseline runs down the
-            // column and glyph tops face right. Readers then extract one line
-            // per column (a vertical-mode font yields one line per glyph in MuPDF).
-            let size = b.width().max(0.1);
-            let ems = text.chars().count().max(1) as f32;
-            let s_adv = b.height() / (ems * size);
-            let (dx, dy) = apply_vec(inv, 0.0, 1.0);
-            let (ux, uy) = apply_vec(inv, 1.0, 0.0);
-            ("StrataOcrH", dx * size * s_adv, dy * size * s_adv, ux * size, uy * size, apply_pt(inv, b.x0 + size * 0.12, b.y0))
-        } else {
-            // The font has no widths (/W): every glyph advances 1 em (/DW 1000) in any
-            // reader, Latin letters too, so the line is scaled to its box by count.
-            let size = b.height().max(0.1);
-            let ems = text.chars().count().max(1) as f32;
-            let xs = b.width() / (ems * size);
-            ("StrataOcrH", e1x * size * xs, e1y * size * xs, e2x * size, e2y * size, apply_pt(inv, b.x0, b.y1 - size * 0.12))
-        };
-        s.push_str(&format!("/{font} 1 Tf {a:.4} {bb:.4} {c:.4} {d:.4} {ox:.3} {oy:.3} Tm <{}> Tj\n", utf16_hex(&text)));
+        let (ax, ay) = l.advance();
+        // (The glyph tops face the text's left: a quarter turn back from its way.)
+        let (ux, uy) = (ay, 0.0 - ax);
+        let (along, size) = if ax != 0.0 { (b.width(), b.height().max(0.1)) } else { (b.height(), b.width().max(0.1)) };
+        let ems = text.chars().count().max(1) as f32;
+        let scale = along / (ems * size);
+        // The baseline starts where the text does, a little above the foot of the box.
+        let foot = size * 0.12;
+        let ox = if ax > 0.0 { b.x0 } else if ax < 0.0 { b.x1 } else if ux > 0.0 { b.x0 + foot } else { b.x1 - foot };
+        let oy = if ay > 0.0 { b.y0 } else if ay < 0.0 { b.y1 } else if uy > 0.0 { b.y0 + foot } else { b.y1 - foot };
+        let (dx, dy) = apply_vec(inv, ax, ay);
+        let (vx, vy) = apply_vec(inv, ux, uy);
+        let (px, py) = apply_pt(inv, ox, oy);
+        let (a, bb, c, d) = (dx * size * scale, dy * size * scale, vx * size, vy * size);
+        s.push_str(&format!("/StrataOcrH 1 Tf {a:.4} {bb:.4} {c:.4} {d:.4} {px:.3} {py:.3} Tm <{}> Tj\n", utf16_hex(&text)));
     }
     s.push_str("ET\nQ\n");
     s
@@ -949,7 +1000,7 @@ mod tests {
     }
 
     fn line(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> OcrTextLine {
-        OcrTextLine { bbox: RectF { x0, y0, x1, y1 }, text: text.into(), vertical: false, block: None, kind: None }
+        OcrTextLine { bbox: RectF { x0, y0, x1, y1 }, text: text.into(), vertical: false, block: None, kind: None, turn: 0 }
     }
 
     #[test]
@@ -1057,6 +1108,62 @@ mod tests {
         assert!(back.get(3).is_some_and(|o| !o.has_text()));
         let rec = back.get(0).unwrap();
         assert!(rec.forced && rec.lines[0].text == "Hello OCR text");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turned_lines_are_written_turned() {
+        let dir = std::env::temp_dir().join(format!("strata-turned-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dest) = (dir.join("scan.pdf"), dir.join("out.pdf"));
+        let mut pdf = PdfDocument::new();
+        scan_page(&mut pdf, "q 600 0 0 800 0 0 cm /Im0 Do Q");
+        pdf.save(src.to_str().unwrap()).unwrap();
+        // A table printed sideways, read turned: its lines run down or up the page; and
+        // a line upside down.
+        let turned = |text: &str, b: [f32; 4], turn: u16| OcrTextLine { turn, ..line(text, b[0], b[1], b[2], b[3]) };
+        let lines = vec![
+            turned("Running down", [100.0, 100.0, 112.0, 340.0], 90),
+            turned("Running up", [200.0, 100.0, 212.0, 300.0], 270),
+            turned("Upside down", [100.0, 500.0, 320.0, 512.0], 180),
+        ];
+        let o = PageOcr { page: 0, forced: false, engine: "test".into(), vertical: false, lines, regions: Vec::new() };
+        // Characters run the way the text does; the reflow sees turned text.
+        let firsts: Vec<RectF> = o.lines.iter().map(|l| char_boxes(l)[0].1).collect();
+        assert!(firsts[0].y0 == 100.0 && firsts[1].y1 == 300.0 && firsts[2].x1 == 320.0, "{firsts:?}");
+        let rich = o.to_rich(600.0, 800.0);
+        let dirs: Vec<[f32; 2]> = rich.blocks.iter().flat_map(|b| match b {
+            RichBlock::Text { lines, .. } => lines.iter().map(|l| l.dir).collect(),
+            _ => Vec::new(),
+        }).collect();
+        assert_eq!(dirs, [[0.0, 1.0], [0.0, -1.0], [-1.0, 0.0]]);
+        let store = OcrStore::embedded(&src, None);
+        store.insert(o);
+        write_searchable(&src, None, &store, None, &dest).unwrap();
+
+        // Each line comes back whole from the text layer, its first letter where the
+        // text starts.
+        let doc = mupdf::Document::open(dest.to_str().unwrap()).unwrap();
+        let tp = doc.load_page(0).unwrap().to_text_page(mupdf::TextPageFlags::empty()).unwrap();
+        let mut found = Vec::new();
+        for b in tp.blocks() {
+            for l in b.lines() {
+                let cs: Vec<_> = l.chars().collect();
+                let Some(first) = cs.first() else { continue };
+                let q = first.quad();
+                found.push((cs.iter().filter_map(|c| c.char()).collect::<String>().trim().to_string(), (q.ul.x + q.lr.x) / 2.0, (q.ul.y + q.lr.y) / 2.0));
+            }
+        }
+        let at = |t: &str| found.iter().find(|f| f.0 == t).map(|f| (f.1, f.2)).unwrap_or_else(|| panic!("{t} not in {found:?}"));
+        let (x, y) = at("Running down");
+        assert!((95.0..117.0).contains(&x) && y < 130.0, "{x} {y}");
+        let (x, y) = at("Running up");
+        assert!((195.0..217.0).contains(&x) && y > 270.0, "{x} {y}");
+        let (x, y) = at("Upside down");
+        assert!(x > 290.0 && (495.0..517.0).contains(&y), "{x} {y}");
+        // The record keeps the turns.
+        let back = OcrStore::embedded(&dest, None);
+        assert_eq!(back.get(0).unwrap().lines.iter().map(|l| l.turn).collect::<Vec<_>>(), [90, 270, 180]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,10 +22,13 @@ use crate::{Device, LineKind, OcrEngine, OcrError, OcrLine, OcrPage, OcrRegion, 
 
 /// The engine's name with the version of its models, recorded with every page read:
 /// pages read by another version can be told (and are read again when asked for).
-/// `r2`: text inside figures and tables is read too.
-pub const ENGINE: &str = "NDLOCR-Lite 2.0.0 r2";
+/// `r2`: text inside figures and tables is read too. `r3`: pages printed sideways or
+/// scanned upside down are turned upright first.
+pub const ENGINE: &str = "NDLOCR-Lite 2.0.0 r3";
 
 const DET_CONF: f32 = 0.25;
+/// Lines read both ways to tell how a page is turned ([`NdlOcr::page_turn`]).
+const TURN_SAMPLES: usize = 8;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
@@ -281,7 +284,80 @@ impl NdlOcr {
         Ok(kept)
     }
 
+    /// The page's turn ([`page_turn`](Self::page_turn)), for diagnosis.
+    #[doc(hidden)]
+    pub fn turn_of(&self, img: &RgbImage) -> Result<u16, OcrError> {
+        let dets = self.detect(img)?;
+        self.page_turn(img, &dets)
+    }
+
+    /// How the page's text is turned: the clockwise turn (0, 90, 180 or 270) that sets it
+    /// upright. The middle stretches of its longest lines are read the way they lie and
+    /// the other way they could run, and the page turns when the other way reads with
+    /// clearly more certainty on most of them (the certainty of a reading: the mean
+    /// probability of its characters). Horizontal lines are read as they are and
+    /// upside down. Vertical ones are read turned to the left, their usual reading
+    /// (Japanese set vertically, or text running down), and turned to the right (text
+    /// running up: a table printed sideways). A page of Latin text running down turns
+    /// too: its lines read either way, but the detector finds them better upright.
+    fn page_turn(&self, img: &RgbImage, dets: &[(Class, [f32; 4], f32, f32)]) -> Result<u16, OcrError> {
+        let mut found: Vec<&(Class, [f32; 4], f32, f32)> = dets.iter().filter(|d| matches!(d.0, Class::Line(_))).collect();
+        found.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let mut lines: Vec<[f32; 4]> = Vec::new();
+        for d in found {
+            if !lines.iter().any(|k| overlap(k, &d.1) > 0.4) {
+                lines.push(d.1);
+            }
+        }
+        let along = |b: &[f32; 4]| (b[2] - b[0]).max(b[3] - b[1]);
+        let across = |b: &[f32; 4]| (b[2] - b[0]).min(b[3] - b[1]);
+        let runs_down = |b: &[f32; 4]| b[3] - b[1] > b[2] - b[0];
+        // Lines of several characters, large enough to read.
+        lines.retain(|b| along(b) >= across(b) * 4.0 && across(b) >= 8.0);
+        let vertical = lines.iter().filter(|b| runs_down(b)).count() * 2 > lines.len();
+        lines.retain(|b| runs_down(b) == vertical);
+        lines.sort_by(|a, b| along(b).total_cmp(&along(a)));
+        lines.truncate(TURN_SAMPLES);
+        let debug = std::env::var("STRATA_OCR_DEBUG").is_ok();
+        let (mut votes, mut gain, mut latin, mut n) = (0usize, 0.0f32, 0usize, 0usize);
+        for b in &lines {
+            let Some(piece) = middle_of(img, b, 16.0) else { continue };
+            let (text, sure) = self.read_scored(&self.rec30, &piece)?;
+            let other = if vertical { imageops::rotate90(&piece) } else { imageops::rotate180(&piece) };
+            let (other_text, other_sure) = self.read_scored(&self.rec30, &other)?;
+            if debug {
+                eprintln!("turn sample {sure:.3} {text} | other {other_sure:.3} {other_text}");
+            }
+            n += 1;
+            votes += (other_sure > sure + 0.05) as usize;
+            gain += other_sure - sure;
+            latin += latin_text(&text) as usize;
+        }
+        let turn = if n < 2 {
+            0
+        } else if (votes * 3 >= n * 2 && gain > 0.1 * n as f32) || (votes * 2 >= n && gain > 0.2 * n as f32) {
+            // (Half the lines suffice when the gain is large: an upside-down scan of
+            // a book reads its rules and leaders, "-----" and "......", with
+            // certainty either way. Upright pages gave no line to the other way.)
+            if vertical { 90 } else { 180 }
+        } else if vertical && votes == 0 && latin * 3 >= n * 2 {
+            270
+        } else {
+            0
+        };
+        if debug {
+            eprintln!("turn: {turn} ({n} samples, {votes} for the other way, mean gain {:.3}, {latin} Latin)", gain / n.max(1) as f32);
+        }
+        Ok(turn)
+    }
+
     fn read(&self, r: &Recognizer, line: &RgbImage) -> Result<String, OcrError> {
+        Ok(self.read_scored(r, line)?.0)
+    }
+
+    /// The reading, and how sure the model was of it: the mean, over its characters
+    /// and the end, of the probability each step gave the class it chose.
+    fn read_scored(&self, r: &Recognizer, line: &RgbImage) -> Result<(String, f32), OcrError> {
         let (w, h) = line.dimensions();
         let img = if h as f32 > w as f32 * 0.8 { imageops::rotate270(line) } else { line.clone() };
         let resized = resize_bilinear_cv(&img, r.width, r.height);
@@ -301,9 +377,13 @@ impl NdlOcr {
         let (steps, classes) = (shape[1], shape[2]);
         let flat: Vec<f32> = logits.iter().copied().collect();
         let mut text = String::new();
+        let (mut sure, mut n) = (0.0f32, 0usize);
         for t in 0..steps {
             let row = &flat[t * classes..(t + 1) * classes];
-            let (best, _) = row.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |acc, (i, &v)| if v > acc.1 { (i, v) } else { acc });
+            let (best, top) = row.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |acc, (i, &v)| if v > acc.1 { (i, v) } else { acc });
+            // Softmax of the chosen class (classes far below it add nothing).
+            sure += 1.0 / row.iter().map(|&v| v - top).filter(|&d| d > -20.0).map(f32::exp).sum::<f32>();
+            n += 1;
             if best == 0 {
                 break;
             }
@@ -311,7 +391,7 @@ impl NdlOcr {
                 text.push(c);
             }
         }
-        Ok(text)
+        Ok((text, if n > 0 { sure / n as f32 } else { 0.0 }))
     }
 
     /// The line read by each recognizer (30, 50 and 100 characters), for diagnosis.
@@ -618,6 +698,24 @@ fn resize_bilinear_cv(img: &RgbImage, w: u32, h: u32) -> Vec<f32> {
 
 /// Intersection over the smaller box: catches both duplicates and a short
 /// candidate nested inside a longer one.
+/// The middle stretch of a line box, at most `squares` times its thickness long.
+fn middle_of(img: &RgbImage, b: &[f32; 4], squares: f32) -> Option<RgbImage> {
+    let (x0, y0) = (b[0].max(0.0), b[1].max(0.0));
+    let (x1, y1) = (b[2].min(img.width() as f32), b[3].min(img.height() as f32));
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w < 2.0 || h < 2.0 {
+        return None;
+    }
+    let (cx, cy, cw, ch) = if h > w {
+        let len = h.min(w * squares);
+        (x0, y0 + (h - len) / 2.0, w, len)
+    } else {
+        let len = w.min(h * squares);
+        (x0 + (w - len) / 2.0, y0, len, h)
+    };
+    Some(imageops::crop_imm(img, cx as u32, cy as u32, cw as u32, ch as u32).to_image())
+}
+
 fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
     let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
@@ -652,8 +750,48 @@ impl OcrEngine for NdlOcr {
         self.recognize_detailed(img, None)
     }
 
+    /// The page is first set upright when its text is turned ([`NdlOcr::page_turn`]);
+    /// the boxes come back on the page as it lies.
     fn recognize_detailed(&self, img: &RgbImage, detail: Option<&RgbImage>) -> Result<OcrPage, OcrError> {
         let dets = self.detect(img)?;
+        let turn = self.page_turn(img, &dets)?;
+        if turn == 0 {
+            return self.read_page(img, detail, dets);
+        }
+        let turned = |i: &RgbImage| match turn {
+            90 => imageops::rotate90(i),
+            180 => imageops::rotate180(i),
+            _ => imageops::rotate270(i),
+        };
+        let (upright, fine) = (turned(img), detail.map(turned));
+        let upright_dets = self.detect(&upright)?;
+        let mut page = self.read_page(&upright, fine.as_ref(), upright_dets)?.unturned(turn, img.width(), img.height());
+        if turn == 180 {
+            return Ok(page);
+        }
+        // Lines set upright on the page beside the turned text (the running head over a
+        // table printed sideways): the detector misses them on the turned page. Long
+        // lines of the page as it lies that no line read turned covers are read as
+        // they lie: the running head first, lines in the lower half last. (A box that
+        // crosses any turned line is a row across the turned text, not such a line.)
+        let crosses = |a: &[f32; 4], b: &[f32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        let missed: Vec<(Class, [f32; 4], f32, f32)> = dets
+            .into_iter()
+            .filter(|(c, b, _, _)| matches!(c, Class::Line(_)) && b[2] - b[0] >= (b[3] - b[1]) * 2.0 && !page.lines.iter().any(|l| crosses(&l.bbox, b)))
+            .collect();
+        if !missed.is_empty() {
+            let half = img.height() as f32 / 2.0;
+            let (top, bottom): (Vec<OcrLine>, Vec<OcrLine>) = self.read_page(img, detail, missed)?.lines.into_iter().filter(|l| !l.text.trim().is_empty()).partition(|l| l.bbox[1] + l.bbox[3] < half * 2.0);
+            let turned_lines = std::mem::take(&mut page.lines);
+            page.lines = top.into_iter().chain(turned_lines).chain(bottom).collect();
+        }
+        Ok(page)
+    }
+}
+
+impl NdlOcr {
+    /// The page read as it lies; `dets` are its detections.
+    fn read_page(&self, img: &RgbImage, detail: Option<&RgbImage>, dets: Vec<(Class, [f32; 4], f32, f32)>) -> Result<OcrPage, OcrError> {
         let mut regions: Vec<OcrRegion> = Vec::new();
         let mut raw_lines: Vec<([f32; 4], LineKind, f32, f32)> = Vec::new();
         for (cls, bb, conf, count) in dets {
@@ -823,9 +961,9 @@ impl OcrEngine for NdlOcr {
             if text.is_empty() || (kind == LineKind::InFigure && !figure_text(&text)) {
                 continue;
             }
-            lines.push(OcrLine { bbox: bb, text, vertical: vertical_line, kind, conf, block: line_block[li] });
+            lines.push(OcrLine { bbox: bb, text, vertical: vertical_line, kind, conf, block: line_block[li], turn: 0 });
         }
-        Ok(OcrPage { width: img.width(), height: img.height(), lines, regions, vertical })
+        Ok(OcrPage { width: img.width(), height: img.height(), lines, regions, vertical, turn: 0 })
     }
 }
 

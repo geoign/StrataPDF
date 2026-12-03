@@ -61,11 +61,18 @@ pub struct OcrLine {
     /// x0, y0, x1, y1 in image pixels.
     pub bbox: [f32; 4],
     pub text: String,
+    /// Set vertically (Japanese), as the line reads upright; see `turn`.
     pub vertical: bool,
     pub kind: LineKind,
     pub conf: f32,
     /// Index into [`OcrPage::regions`] of the text block holding the line.
     pub block: Option<usize>,
+    /// How the line is turned on the page, in degrees clockwise from upright (a page
+    /// read turned, [`OcrPage::turn`]): a horizontal line runs down the page at 90
+    /// with the letter tops facing right, is upside down at 180 and runs up at 270
+    /// with the tops facing left.
+    #[serde(default)]
+    pub turn: u16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,11 +91,60 @@ pub struct OcrPage {
     pub regions: Vec<OcrRegion>,
     /// Most lines are vertical.
     pub vertical: bool,
+    /// The clockwise turn, in degrees, that set the page upright to be read (0 when it
+    /// was): a table printed sideways, a page scanned upside down.
+    #[serde(default)]
+    pub turn: u16,
 }
 
 impl OcrPage {
     pub fn text(&self) -> String {
         self.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The page as read after turning it clockwise by `turn` degrees, put back on the
+    /// page as it is (`width` × `height` pixels): the boxes move back, and each line
+    /// records how it is turned there.
+    pub fn unturned(mut self, turn: u16, width: u32, height: u32) -> OcrPage {
+        let (w, h) = (width as f32, height as f32);
+        let back = |b: [f32; 4]| match turn {
+            90 => [b[1], h - b[2], b[3], h - b[0]],
+            180 => [w - b[2], h - b[3], w - b[0], h - b[1]],
+            270 => [w - b[3], b[0], w - b[1], b[2]],
+            _ => b,
+        };
+        for l in &mut self.lines {
+            l.bbox = back(l.bbox);
+            l.turn = (360 - turn) % 360;
+        }
+        for r in &mut self.regions {
+            r.bbox = back(r.bbox);
+        }
+        self.width = width;
+        self.height = height;
+        self.turn = turn;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boxes_of_a_turned_page_go_back() {
+        // A 100 × 200 page read turned 90° clockwise (200 × 100): a box near the
+        // turned page's top left lies near the page's bottom left.
+        let line = OcrLine { bbox: [10.0, 20.0, 60.0, 30.0], text: "abc".into(), vertical: false, kind: LineKind::Main, conf: 1.0, block: None, turn: 0 };
+        let page = |turn| OcrPage { width: 0, height: 0, lines: vec![line.clone()], regions: Vec::new(), vertical: false, turn: 0 }.unturned(turn, 100, 200);
+        let p = page(90);
+        assert_eq!(p.lines[0].bbox, [20.0, 140.0, 30.0, 190.0]);
+        assert!(!p.lines[0].vertical && p.lines[0].turn == 270 && p.turn == 90);
+        assert_eq!(page(180).lines[0].bbox, [40.0, 170.0, 90.0, 180.0]);
+        let p = page(270);
+        assert_eq!(p.lines[0].bbox, [70.0, 10.0, 80.0, 60.0]);
+        assert_eq!(p.lines[0].turn, 90);
+        assert_eq!((p.width, p.height), (100, 200));
     }
 }
 
