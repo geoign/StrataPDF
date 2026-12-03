@@ -319,12 +319,19 @@ impl NdlOcr {
         lines.sort_by(|a, b| along(b).total_cmp(&along(a)));
         lines.truncate(TURN_SAMPLES);
         let debug = std::env::var("STRATA_OCR_DEBUG").is_ok();
+        let started = std::time::Instant::now();
         let (mut votes, mut gain, mut latin, mut n) = (0usize, 0.0f32, 0usize, 0usize);
         for b in &lines {
             let Some(piece) = middle_of(img, b, 16.0) else { continue };
             let (text, sure) = self.read_scored(&self.rec30, &piece)?;
-            let other = if vertical { imageops::rotate90(&piece) } else { imageops::rotate180(&piece) };
-            let (other_text, other_sure) = self.read_scored(&self.rec30, &other)?;
+            // (No reading of the other way can beat one this sure by a vote's margin:
+            // it is not read, and counts as no gain.)
+            let (other_text, other_sure) = if sure > 0.95 {
+                (String::new(), sure)
+            } else {
+                let other = if vertical { imageops::rotate90(&piece) } else { imageops::rotate180(&piece) };
+                self.read_scored(&self.rec30, &other)?
+            };
             if debug {
                 eprintln!("turn sample {sure:.3} {text} | other {other_sure:.3} {other_text}");
             }
@@ -332,6 +339,11 @@ impl NdlOcr {
             votes += (other_sure > sure + 0.05) as usize;
             gain += other_sure - sure;
             latin += latin_text(&text) as usize;
+            // An upright page shows in its first lines: none reads better the other
+            // way, and too few are Latin to turn a page of them running down.
+            if n == 4 && votes == 0 && (!vertical || latin <= 1) {
+                break;
+            }
         }
         let turn = if n < 2 {
             0
@@ -346,7 +358,7 @@ impl NdlOcr {
             0
         };
         if debug {
-            eprintln!("turn: {turn} ({n} samples, {votes} for the other way, mean gain {:.3}, {latin} Latin)", gain / n.max(1) as f32);
+            eprintln!("turn: {turn} ({n} samples, {votes} for the other way, mean gain {:.3}, {latin} Latin, {} ms)", gain / n.max(1) as f32, started.elapsed().as_millis());
         }
         Ok(turn)
     }
