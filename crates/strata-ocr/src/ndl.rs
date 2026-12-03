@@ -22,7 +22,8 @@ use crate::{Device, LineKind, OcrEngine, OcrError, OcrLine, OcrPage, OcrRegion, 
 
 /// The engine's name with the version of its models, recorded with every page read:
 /// pages read by another version can be told (and are read again when asked for).
-pub const ENGINE: &str = "NDLOCR-Lite 2.0.0";
+/// `r2`: text inside figures and tables is read too.
+pub const ENGINE: &str = "NDLOCR-Lite 2.0.0 r2";
 
 const DET_CONF: f32 = 0.25;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
@@ -214,6 +215,70 @@ impl NdlOcr {
             dets.push((cls, bb, scores[i], counts.get(i).copied().unwrap_or(100.0)));
         }
         Ok(dets)
+    }
+
+    /// Lines inside the figure, chart and table regions of a page, as (box, confidence,
+    /// length class). The detector labels such a region and returns no lines in it (a
+    /// table of 40 rows came back as its title alone; the labels of a map, as nothing),
+    /// but finds them in strips of the region on their own: full width and about a third
+    /// of it high (on vertical pages turned the other way), overlapping by more than a
+    /// line. A line cut by a strip's edge is whole in the next strip. Lines that overlap
+    /// one in `found` are left out.
+    fn lines_in_figures(&self, img: &RgbImage, regions: &[OcrRegion], found: &[[f32; 4]], vertical: bool) -> Result<Vec<([f32; 4], f32, f32)>, OcrError> {
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        let area = |r: &[f32; 4]| ((r[2] - r[0]) * (r[3] - r[1])).max(0.0);
+        let mut figs: Vec<[f32; 4]> = regions.iter().filter(|r| matches!(r.kind, RegionKind::Figure | RegionKind::Chart | RegionKind::Table)).map(|r| r.bbox).collect();
+        figs.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        let mut chosen: Vec<[f32; 4]> = Vec::new();
+        for f in figs {
+            // (Not an icon or a logo, nor the Chart that repeats a Figure.)
+            if f[2] - f[0] < 48.0 || f[3] - f[1] < 48.0 || area(&f) < w * h * 0.01 || chosen.iter().any(|c| overlap(c, &f) > 0.8) {
+                continue;
+            }
+            chosen.push(f);
+        }
+        const PAD: f32 = 6.0;
+        let mut out: Vec<([f32; 4], f32, f32)> = Vec::new();
+        for f in chosen {
+            let r = [(f[0] - PAD).max(0.0), (f[1] - PAD).max(0.0), (f[2] + PAD).min(w), (f[3] + PAD).min(h)];
+            // Strips follow each other along y (along x on vertical pages).
+            let (a0, a1, across) = if vertical { (r[0], r[2], r[3] - r[1]) } else { (r[1], r[3], r[2] - r[0]) };
+            let len = (across * 0.3).max(160.0);
+            let lap = (len * 0.25).max(48.0);
+            let n = if a1 - a0 <= len { 1 } else { ((a1 - a0 - lap) / (len - lap)).ceil() as usize };
+            let step = if n > 1 { (a1 - a0 - len) / (n - 1) as f32 } else { 0.0 };
+            for i in 0..n {
+                let (s0, s1) = if n > 1 { (a0 + step * i as f32, a0 + step * i as f32 + len) } else { (a0, a1) };
+                let strip = if vertical { [s0, r[1], s1, r[3]] } else { [r[0], s0, r[2], s1] };
+                let (x0, y0) = (strip[0] as u32, strip[1] as u32);
+                let (x1, y1) = ((strip[2] as u32).min(img.width()), (strip[3] as u32).min(img.height()));
+                if x1 <= x0 + 8 || y1 <= y0 + 8 {
+                    continue;
+                }
+                let crop = imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image();
+                let (e0, e1) = if vertical { (x0 as f32, x1 as f32) } else { (y0 as f32, y1 as f32) };
+                for (cls, b, conf, count) in self.detect(&crop)? {
+                    if !matches!(cls, Class::Line(_)) {
+                        continue;
+                    }
+                    let bb = [b[0] + x0 as f32, b[1] + y0 as f32, b[2] + x0 as f32, b[3] + y0 as f32];
+                    let (lo, hi) = if vertical { (bb[0], bb[2]) } else { (bb[1], bb[3]) };
+                    if (i > 0 && lo <= e0 + 2.0) || (i + 1 < n && hi >= e1 - 2.0) {
+                        continue;
+                    }
+                    out.push((bb, conf, count));
+                }
+            }
+        }
+        // The most confident of overlapping candidates (the same line seen in two strips).
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut kept: Vec<([f32; 4], f32, f32)> = Vec::new();
+        for l in out {
+            if !found.iter().any(|f| overlap(f, &l.0) > 0.4) && !kept.iter().any(|k| overlap(&k.0, &l.0) > 0.4) {
+                kept.push(l);
+            }
+        }
+        Ok(kept)
     }
 
     fn read(&self, r: &Recognizer, line: &RgbImage) -> Result<String, OcrError> {
@@ -424,6 +489,19 @@ fn non_space(t: &str) -> usize {
 }
 
 /// Mostly Latin letters, digits and ASCII punctuation (an English line).
+/// Whether a reading in a figure is text: two letters or digits, or one that is not
+/// ASCII (a kanji), and no stuck repetition. Rules, arrows and dots read as dashes
+/// and stray letters.
+fn figure_text(t: &str) -> bool {
+    let mut alnum = t.chars().filter(|c| c.is_alphanumeric());
+    let ok = match (alnum.next(), alnum.next()) {
+        (Some(_), Some(_)) => true,
+        (Some(c), None) => !c.is_ascii(),
+        _ => false,
+    };
+    ok && !degenerate(t)
+}
+
 fn latin_text(t: &str) -> bool {
     let (mut ascii, mut other, mut letters) = (0usize, 0usize, 0usize);
     for c in t.chars().filter(|c| !c.is_whitespace()) {
@@ -616,9 +694,13 @@ impl OcrEngine for NdlOcr {
         // beside "II. 海底噴火との遭遇"): read as one, it drops characters (the
         // numerals) and mixes the columns. It is cut where it holds a blank stretch
         // several times its height.
+        let vertical_count = kept.iter().filter(|l| l.0[3] - l.0[1] > l.0[2] - l.0[0]).count();
+        let vertical = vertical_count * 2 > kept.len();
+        let found: Vec<[f32; 4]> = kept.iter().map(|l| l.0).collect();
+        for (bb, conf, count) in self.lines_in_figures(img, &regions, &found, vertical)? {
+            kept.push((bb, LineKind::InFigure, conf, count));
+        }
         let raw_lines: Vec<([f32; 4], LineKind, f32, f32)> = kept.into_iter().flat_map(|l| split_at_gaps(img, l.0).into_iter().map(move |b| (b, l.1, l.2, l.3))).collect();
-        let vertical_count = raw_lines.iter().filter(|l| l.0[3] - l.0[1] > l.0[2] - l.0[0]).count();
-        let vertical = vertical_count * 2 > raw_lines.len();
 
         // Group lines into text blocks (by line center).
         let blocks: Vec<usize> = regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::TextBlock).map(|(i, _)| i).collect();
@@ -632,7 +714,7 @@ impl OcrEngine for NdlOcr {
                 area(regions[a].bbox).total_cmp(&area(regions[b].bbox))
             })
         };
-        let line_block: Vec<Option<usize>> = raw_lines.iter().map(|l| in_block(&l.0)).collect();
+        let line_block: Vec<Option<usize>> = raw_lines.iter().map(|l| if l.1 == LineKind::InFigure { None } else { in_block(&l.0) }).collect();
         // A block inside a larger one (a heading in its section: the detector often gives
         // both) is ordered line by line with the larger one, unless their lines lie side by
         // side (columns). Ordered as a box of its own, overlapping the other, it came
@@ -655,7 +737,7 @@ impl OcrEngine for NdlOcr {
         // Units for ordering: each text block with its lines, and lone lines.
         let mut groups: Vec<([f32; 4], Vec<usize>)> = Vec::new();
         let mut block_group: std::collections::HashMap<usize, usize> = Default::default();
-        for (li, l) in raw_lines.iter().enumerate() {
+        for (li, l) in raw_lines.iter().enumerate().filter(|(_, l)| l.1 != LineKind::InFigure) {
             match line_block[li].map(|b| unit[b]) {
                 Some(bi) => {
                     let gi = *block_group.entry(bi).or_insert_with(|| {
@@ -679,6 +761,10 @@ impl OcrEngine for NdlOcr {
             }
             ordered_lines.extend(ls);
         }
+        // Text in figures after the running text, whose order it leaves as it was.
+        let fig: Vec<usize> = (0..raw_lines.len()).filter(|&li| raw_lines[li].1 == LineKind::InFigure).collect();
+        let fig_rects: Vec<[f32; 4]> = fig.iter().map(|&li| raw_lines[li].0).collect();
+        ordered_lines.extend(order::order(&fig_rects, vertical, gap).into_iter().map(|i| fig[i]));
 
         let mut lines = Vec::with_capacity(ordered_lines.len());
         for li in ordered_lines {
@@ -734,7 +820,7 @@ impl OcrEngine for NdlOcr {
                 let each = self.read_with_each(&crop)?;
                 eprintln!("[{x0},{y0},{x1},{y1}] class={count:.0} -> {text}\n   30: {}\n   50: {}\n  100: {}", each[0], each[1], each[2]);
             }
-            if text.is_empty() {
+            if text.is_empty() || (kind == LineKind::InFigure && !figure_text(&text)) {
                 continue;
             }
             lines.push(OcrLine { bbox: bb, text, vertical: vertical_line, kind, conf, block: line_block[li] });

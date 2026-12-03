@@ -109,10 +109,18 @@ impl PageOcr {
         self.lines.iter().any(|l| !l.text.trim().is_empty())
     }
 
-    fn blocks(&self) -> Vec<Vec<&OcrTextLine>> {
+    /// Lines of running text: not those the engine read inside a figure, chart or table
+    /// (labels, cells), which the reflow leaves to the figure's image. Search, selection
+    /// and the searchable PDF take every line.
+    fn running(&self) -> impl Iterator<Item = &OcrTextLine> {
+        self.lines.iter().filter(|l| l.kind.as_deref() != Some("InFigure"))
+    }
+
+    fn blocks(&self, figures: bool) -> Vec<Vec<&OcrTextLine>> {
         let mut out: Vec<Vec<&OcrTextLine>> = Vec::new();
         let mut last_block: Option<Option<u32>> = None;
-        for l in &self.lines {
+        let lines: Box<dyn Iterator<Item = &OcrTextLine>> = if figures { Box::new(self.lines.iter()) } else { Box::new(self.running()) };
+        for l in lines {
             match (last_block, l.block) {
                 (Some(Some(a)), Some(b)) if a == b => out.last_mut().unwrap().push(l),
                 _ => out.push(vec![l]),
@@ -125,7 +133,7 @@ impl PageOcr {
     /// Text for selection and copy in the viewer.
     pub fn to_page_text(&self) -> PageText {
         let blocks = self
-            .paragraphs(false)
+            .paragraphs(false, true)
             .into_iter()
             .map(|ls| {
                 let lines: Vec<TextLine> = ls
@@ -153,15 +161,16 @@ impl PageOcr {
     /// text one column per block (paragraphs are found from indents later),
     /// horizontal text at indented lines and after short lines.
     fn paragraph_blocks(&self) -> Vec<Vec<&OcrTextLine>> {
-        self.paragraphs(true)
+        self.paragraphs(true, false)
     }
 
     /// Paragraphs from indents and short lines. With `split_columns`, vertical
     /// text is returned one column per group (the reflow heuristics rejoin
-    /// columns themselves); otherwise columns are grouped into paragraphs.
-    fn paragraphs(&self, split_columns: bool) -> Vec<Vec<&OcrTextLine>> {
+    /// columns themselves); otherwise columns are grouped into paragraphs. With
+    /// `figures`, the text read inside figures and tables too.
+    fn paragraphs(&self, split_columns: bool, figures: bool) -> Vec<Vec<&OcrTextLine>> {
         let mut out = Vec::new();
-        for ls in self.blocks() {
+        for ls in self.blocks(figures) {
             let vertical = ls.iter().all(|l| l.vertical);
             if vertical && split_columns {
                 out.extend(ls.into_iter().map(|l| vec![l]));
@@ -193,7 +202,7 @@ impl PageOcr {
 
     /// Structured text for reflow, with figure/table regions as image blocks.
     /// The engine's layout of the page in the classes of the layout model: (line
-    /// box, class, region) per line, as reflow takes them from that model for pages
+    /// box, class, region) per line of running text, as reflow takes them from that model for pages
     /// with a text layer. Titles become section headers, captions and notes stay
     /// what they are, and lines inside a running head or page number region are
     /// page headers. Empty for OCR results cached without line classes.
@@ -206,8 +215,7 @@ impl PageOcr {
             let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
             self.regions.iter().find(|r| matches!(r.kind.as_str(), "Header" | "Folio") && r.bbox.x0 <= x && x <= r.bbox.x1 && r.bbox.y0 <= y && y <= r.bbox.y1).map(|r| r.kind.as_str())
         };
-        self.lines
-            .iter()
+        self.running()
             .enumerate()
             .map(|(i, l)| {
                 let class = match (region_of(&l.bbox), l.kind.as_deref()) {
@@ -942,6 +950,36 @@ mod tests {
 
     fn line(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> OcrTextLine {
         OcrTextLine { bbox: RectF { x0, y0, x1, y1 }, text: text.into(), vertical: false, block: None, kind: None }
+    }
+
+    #[test]
+    fn text_in_figures_is_searchable_but_not_running_text() {
+        let mut body = line("Results of the survey", 50.0, 50.0, 300.0, 62.0);
+        body.kind = Some("Main".into());
+        let mut cell = line("Sample 12", 80.0, 200.0, 160.0, 210.0);
+        cell.kind = Some("InFigure".into());
+        let o = PageOcr {
+            page: 0,
+            forced: false,
+            engine: strata_ocr::ndl::ENGINE.into(),
+            vertical: false,
+            lines: vec![body, cell],
+            regions: vec![OcrRegionInfo { bbox: RectF { x0: 60.0, y0: 180.0, x1: 400.0, y1: 400.0 }, kind: "Table".into() }],
+        };
+        let rich = o.to_rich(500.0, 700.0);
+        let texts: Vec<String> = rich
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                RichBlock::Text { lines, .. } => Some(lines.iter().flat_map(|l| l.chars.iter().map(|c| c.c)).collect()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Results of the survey"]);
+        assert!(rich.blocks.iter().any(|b| matches!(b, RichBlock::Image { .. })));
+        assert_eq!(o.layout_classes().len(), 1);
+        assert_eq!(o.to_page_text().blocks.len(), 2);
+        assert_eq!(o.search("sample 12").len(), 1);
     }
 
     /// Lines of text of a page: (text, left of the first character, right of the last).

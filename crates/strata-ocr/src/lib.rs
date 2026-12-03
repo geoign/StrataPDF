@@ -33,6 +33,9 @@ pub enum LineKind {
     Note,
     InlineNote,
     Title,
+    /// Text inside a figure, chart or table region (labels, cells): searchable, but
+    /// not running text.
+    InFigure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
