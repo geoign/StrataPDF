@@ -305,7 +305,7 @@ impl PageOcr {
                 blocks.push(RichBlock::Image { bbox: r.bbox });
             }
         }
-        RichPage { width, height, blocks, fonts: Vec::new() }
+        RichPage { width, height, blocks, fonts: Vec::new(), outlined: false }
     }
 
     /// Case-insensitive search in OCR text; one quad per matched line segment.

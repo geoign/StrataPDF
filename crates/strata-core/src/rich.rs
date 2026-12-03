@@ -72,7 +72,14 @@ pub struct RichPage {
     pub height: f32,
     pub blocks: Vec<RichBlock>,
     pub fonts: Vec<FontInfo>,
+    /// The page draws its letters as outlines (vector paths) and has no text of its own
+    /// (found by [`from_page`](Self::from_page)).
+    pub outlined: bool,
 }
+
+/// Paths the size of letters that make a page without text one of outlined text. Such a
+/// page has hundreds (a page of a report: 300 to 1,000, one per letter or word).
+pub const OUTLINE_GLYPHS: usize = 100;
 
 struct FontTable {
     fonts: Vec<FontInfo>,
@@ -282,7 +289,25 @@ impl RichPage {
     pub fn from_page(page: &Page, tp: &TextPage, width: f32, height: f32) -> RichPage {
         let mut rich = Self::from_text_page(tp, width, height);
         rich.name_glyphs(page);
+        rich.outlined = rich.outlined_text(page);
         rich
+    }
+
+    /// Whether the page draws its letters as outlines (text converted to curves by the
+    /// typesetter or a drawing program): it has next to no text, images cover less than
+    /// half of it, and a second extraction that collects vector paths finds at least
+    /// [`OUTLINE_GLYPHS`] of the size of letters (taller than a rule, lower than a
+    /// heading, narrower than half the page). Only pages without text pay for that.
+    fn outlined_text(&self, page: &Page) -> bool {
+        let (chars, _, image_area) = crate::reflow::text_and_images(self);
+        let (w, h) = (self.width, self.height);
+        if chars >= 20 || image_area > w * h * 0.5 {
+            return false;
+        }
+        let Ok(tp) = page.to_text_page(TextPageFlags::COLLECT_VECTORS) else { return false };
+        let paths = Self::from_text_page(&tp, w, h);
+        let letter = |r: &RectF| r.height() > h * 0.003 && r.height() < h * 0.04 && r.width() < w * 0.5;
+        paths.blocks.iter().filter(|b| matches!(b, RichBlock::Vector { bbox } if letter(bbox))).count() >= OUTLINE_GLYPHS
     }
 
     /// Replace U+FFFD by the text of the glyph where its name says what it is.
@@ -360,7 +385,7 @@ impl RichPage {
             let p = tp.as_raw();
             walk(ctx, (*p).first_block, &mut blocks, &mut fonts, 0);
         }
-        let mut rich = RichPage { width, height, blocks, fonts: fonts.fonts };
+        let mut rich = RichPage { width, height, blocks, fonts: fonts.fonts, outlined: false };
         rich.recode();
         rich
     }

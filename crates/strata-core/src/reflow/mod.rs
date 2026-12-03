@@ -440,11 +440,52 @@ fn fix_accents(s: &str) -> String {
     out.nfc().collect()
 }
 
-/// Why a page's text layer is unusable, if it is: no text on an image-covered
-/// page (scan), or mostly undecodable characters (fonts without ToUnicode).
-/// Characters too small to see do not count: reflow drops them, so the choice of
-/// pages to OCR has to judge without them too.
+/// Why a page's text layer is unusable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OcrNeed {
+    /// No text on an image-covered page.
+    Scan,
+    /// No text, the letters being drawn as outlines ([`RichPage::outlined`]).
+    Outlined,
+    /// Mostly undecodable characters (fonts without ToUnicode).
+    BrokenFont,
+}
+
+impl OcrNeed {
+    /// The reason, as shown to the user.
+    pub fn reason(self) -> &'static str {
+        match self {
+            OcrNeed::Scan => "テキスト層のないスキャンページ",
+            OcrNeed::Outlined => "文字がアウトライン（図形）で描かれ、テキスト層のないページ",
+            OcrNeed::BrokenFont => "文字コードを復元できないフォント（ToUnicode なし）",
+        }
+    }
+}
+
+/// Why a page's text layer is unusable, if it is ([`ocr_need`]), as shown to the user.
 pub fn needs_ocr(p: &RichPage) -> Option<String> {
+    ocr_need(p).map(|n| n.reason().to_string())
+}
+
+/// Whether a page's text layer is unusable, and why. Characters too small to see do not
+/// count: reflow drops them, so the choice of pages to OCR has to judge without them too.
+pub fn ocr_need(p: &RichPage) -> Option<OcrNeed> {
+    let (total, bad, image_area) = text_and_images(p);
+    let page_area = (p.width * p.height).max(1.0);
+    if total < 20 && image_area > page_area * 0.5 {
+        Some(OcrNeed::Scan)
+    } else if total < 20 && p.outlined {
+        Some(OcrNeed::Outlined)
+    } else if total >= 20 && bad as f32 > total as f32 * 0.3 {
+        Some(OcrNeed::BrokenFont)
+    } else {
+        None
+    }
+}
+
+/// Visible characters of a page's body (not its top and bottom 5%), how many of them
+/// are undecodable, and the area its images cover.
+pub(crate) fn text_and_images(p: &RichPage) -> (usize, usize, f32) {
     let (mut total, mut bad) = (0usize, 0usize);
     let mut image_area = 0.0f32;
     for b in &p.blocks {
@@ -469,14 +510,7 @@ pub fn needs_ocr(p: &RichPage) -> Option<String> {
             _ => {}
         }
     }
-    let page_area = (p.width * p.height).max(1.0);
-    if total < 20 && image_area > page_area * 0.5 {
-        Some("テキスト層のないスキャンページ".into())
-    } else if total >= 20 && bad as f32 > total as f32 * 0.3 {
-        Some("文字コードを復元できないフォント（ToUnicode なし）".into())
-    } else {
-        None
-    }
+    (total, bad, image_area)
 }
 
 /// A publisher's cover sheet ("To cite this article", "Downloaded from", terms of

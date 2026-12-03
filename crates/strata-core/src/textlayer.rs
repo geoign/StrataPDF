@@ -7,6 +7,7 @@ use crate::doc::{open_engine, Engine};
 use crate::ocr::OcrScope;
 use crate::ocrq::LayerQuality;
 use crate::pdfcontent::{self, TextShows};
+use crate::reflow::OcrNeed;
 use crate::rich::{reflow_flags, RichPage};
 
 /// The text layer of one page.
@@ -16,6 +17,8 @@ pub enum PageLayer {
     Text,
     /// A scan without text.
     NoText,
+    /// A page without text whose letters are drawn as outlines (vector paths).
+    Outlined,
     /// Text whose fonts cannot be mapped to Unicode.
     BrokenFont,
     /// A scan with another program's OCR text.
@@ -29,6 +32,7 @@ impl PageLayer {
         match self {
             PageLayer::Text => "text",
             PageLayer::NoText => "no-text",
+            PageLayer::Outlined => "outlined",
             PageLayer::BrokenFont => "broken-font",
             PageLayer::Foreign => "foreign-ocr",
             PageLayer::Ours => "strata-ocr",
@@ -76,7 +80,7 @@ impl Assessment {
     pub fn suggested_scope(&self) -> Option<OcrScope> {
         if self.poor_layer() {
             Some(OcrScope::Scans)
-        } else if self.count(PageLayer::NoText) + self.count(PageLayer::BrokenFont) + self.poor_pages() > 0 {
+        } else if self.count(PageLayer::NoText) + self.count(PageLayer::Outlined) + self.count(PageLayer::BrokenFont) + self.poor_pages() > 0 {
             Some(OcrScope::Needed)
         } else {
             None
@@ -88,6 +92,9 @@ impl Assessment {
         let mut out = Vec::new();
         if self.count(PageLayer::NoText) > 0 {
             out.push("no-text");
+        }
+        if self.count(PageLayer::Outlined) > 0 {
+            out.push("outlined-text");
         }
         if self.count(PageLayer::BrokenFont) > 0 {
             out.push("broken-font");
@@ -140,8 +147,12 @@ pub fn assess(path: &Path, password: Option<&str>) -> Result<Assessment, String>
             continue;
         };
         let rich = RichPage::from_page(&pg, &tp, b.width(), b.height());
-        let a = if let Some(reason) = crate::reflow::needs_ocr(&rich) {
-            let layer = if reason.contains("ToUnicode") { PageLayer::BrokenFont } else { PageLayer::NoText };
+        let a = if let Some(need) = crate::reflow::ocr_need(&rich) {
+            let layer = match need {
+                OcrNeed::Scan => PageLayer::NoText,
+                OcrNeed::Outlined => PageLayer::Outlined,
+                OcrNeed::BrokenFont => PageLayer::BrokenFont,
+            };
             PageAssessment { layer, ..none }
         } else if crate::reflow::scanned_with_text(&rich) {
             foreign_texts.push(crate::reflow::page_text(&rich));
@@ -154,4 +165,52 @@ pub fn assess(path: &Path, password: Option<&str>) -> Result<Assessment, String>
     }
     let quality = LayerQuality::assess_document(&foreign_texts, n as usize);
     Ok(Assessment { pages, quality })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mupdf::pdf::PdfDocument;
+    use mupdf::{Buffer, Font, SimpleFontEncoding};
+
+    fn page(pdf: &mut PdfDocument, content: &str) {
+        let font = pdf.add_simple_font(&Font::new("Helvetica").unwrap(), SimpleFontEncoding::Latin).unwrap();
+        let mut fonts = pdf.new_dict().unwrap();
+        fonts.dict_put("F1", font).unwrap();
+        let mut res = pdf.new_dict().unwrap();
+        res.dict_put("Font", fonts).unwrap();
+        let n = pdf.page_count().unwrap();
+        pdf.new_page((600.0f32, 800.0f32)).unwrap();
+        let stream = pdf.add_stream(&Buffer::from_bytes(content.as_bytes()).unwrap(), None, false).unwrap();
+        let mut p = pdf.find_page(n).unwrap();
+        p.dict_put("Resources", res).unwrap();
+        p.dict_put("Contents", stream).unwrap();
+    }
+
+    /// `n` filled shapes the size of letters, in rows.
+    fn letters(n: usize) -> String {
+        (0..n).map(|i| format!("{} {} 6 8 re f\n", 60 + (i % 40) * 12, 700 - (i / 40) * 14)).collect()
+    }
+
+    #[test]
+    fn text_drawn_as_outlines_needs_ocr() {
+        let dir = std::env::temp_dir().join(format!("strata-outlined-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("outlined.pdf");
+        let mut pdf = PdfDocument::new();
+        // Letters drawn as paths; a figure (a frame and a few marks); a blank page; and
+        // a page of text with many small shapes (a chart with its labels).
+        page(&mut pdf, &letters(400));
+        page(&mut pdf, &format!("50 50 500 700 re S\n{}", letters(60)));
+        page(&mut pdf, "");
+        page(&mut pdf, &format!("BT /F1 12 Tf 100 300 Td (A chart with labels that are set in a font) Tj ET\n{}", letters(400)));
+        pdf.save(src.to_str().unwrap()).unwrap();
+
+        let a = assess(&src, None).unwrap();
+        let layers: Vec<PageLayer> = a.pages.iter().map(|p| p.layer).collect();
+        assert_eq!(layers, [PageLayer::Outlined, PageLayer::Text, PageLayer::Text, PageLayer::Text]);
+        assert_eq!(a.findings(), ["outlined-text"]);
+        assert_eq!(a.suggested_scope(), Some(OcrScope::Needed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

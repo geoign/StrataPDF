@@ -28,6 +28,7 @@ fn main() {
                                 "path": path,
                                 "pages": r.pages.len(),
                                 "no_text": r.count(PageLayer::NoText),
+                                "outlined": r.count(PageLayer::Outlined),
                                 "broken_font": r.count(PageLayer::BrokenFont),
                                 "foreign": foreign.len(),
                                 "ours": r.count(PageLayer::Ours),

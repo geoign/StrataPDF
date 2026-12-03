@@ -218,6 +218,7 @@ fn assessment_json(path: &Path, a: &Assessment) -> serde_json::Value {
         "path": path.display().to_string(),
         "pages": a.pages.len(),
         "no_text": a.count(PageLayer::NoText),
+        "outlined": a.count(PageLayer::Outlined),
         "broken_font": a.count(PageLayer::BrokenFont),
         "foreign_ocr": a.count(PageLayer::Foreign),
         "poor_pages": a.poor_pages(),
@@ -234,7 +235,7 @@ fn check(input: &Path, a: &Args) -> Result<String, String> {
         return Ok(assessment_json(input, &r).to_string());
     }
     let mut parts = vec![format!("{} pages", r.pages.len())];
-    for (layer, n) in [PageLayer::NoText, PageLayer::BrokenFont, PageLayer::Foreign, PageLayer::Ours].map(|l| (l, r.count(l))) {
+    for (layer, n) in [PageLayer::NoText, PageLayer::Outlined, PageLayer::BrokenFont, PageLayer::Foreign, PageLayer::Ours].map(|l| (l, r.count(l))) {
         if n > 0 {
             parts.push(format!("{} {n}", layer.name()));
         }
