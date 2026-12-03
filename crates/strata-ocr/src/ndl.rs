@@ -336,8 +336,12 @@ impl NdlOcr {
                 eprintln!("turn sample {sure:.3} {text} | other {other_sure:.3} {other_text}");
             }
             n += 1;
-            votes += (other_sure > sure + 0.05) as usize;
-            gain += other_sure - sure;
+            // (A reading of the other way that is no text, the dots of a map's
+            // pattern read as "・・・・", is no evidence for turning.)
+            if other_sure == sure || wordlike(&other_text) {
+                votes += (other_sure > sure + 0.05) as usize;
+                gain += other_sure - sure;
+            }
             latin += latin_text(&text) as usize;
             // An upright page shows in its first lines: none reads better the other
             // way, and too few are Latin to turn a page of them running down.
@@ -592,6 +596,20 @@ fn figure_text(t: &str) -> bool {
         _ => false,
     };
     ok && !degenerate(t)
+}
+
+/// At least three different letters or digits: a reading that could be text.
+fn wordlike(t: &str) -> bool {
+    let mut seen: Vec<char> = Vec::new();
+    for c in t.chars().filter(|c| c.is_alphanumeric()) {
+        if !seen.contains(&c) {
+            seen.push(c);
+            if seen.len() >= 3 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn latin_text(t: &str) -> bool {
@@ -1050,5 +1068,11 @@ mod tests {
     fn latin_lines() {
         assert!(latin_text("Geol. Surv. Japan, vol. 38(11), p. 609-630."));
         assert!(!latin_text("1986年伊豆大島噴火は,若干の前兆的現象に続いて,"));
+    }
+
+    #[test]
+    fn readings_that_could_be_text() {
+        assert!(wordlike("Table 1") && wordlike("噴火は") && wordlike("1986"));
+        assert!(!wordlike("・・・・・・・・") && !wordlike("------") && !wordlike("1111 0000") && !wordlike(""));
     }
 }
