@@ -97,6 +97,21 @@ impl Font {
         .map(|inner| Self { inner })
     }
 
+    /// A font on the data of `buffer`, without copying it: MuPDF keeps its own reference
+    /// to the buffer, so many fonts can share one font file in memory.
+    pub fn from_buffer_with_index(name: &str, index: i32, buffer: &Buffer) -> Result<Self, Error> {
+        let c_name = CString::new(name)?;
+        unsafe {
+            ffi_try!(mupdf_new_font_from_buffer(
+                context(),
+                c_name.as_ptr(),
+                index,
+                buffer.inner
+            ))
+        }
+        .map(|inner| Self { inner })
+    }
+
     pub fn new_cjk(ordering: CjkFontOrdering) -> Result<Self, Error> {
         unsafe { ffi_try!(mupdf_new_cjk_font(context(), ordering as i32)) }
             .map(|inner| Self { inner })

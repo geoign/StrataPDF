@@ -6,6 +6,9 @@
 - `src/text_page.rs`: `TextPage::as_raw()` exposes the `fz_stext_page` pointer so that
   structure and grid blocks (segmentation, table hunting) can be walked.
 - `src/font.rs`: `Font::as_raw()` exposes the `fz_font` pointer (glyph names in the corpus tools).
+- `src/font.rs`: `Font::from_buffer_with_index()` makes a font on a shared `Buffer` without
+  copying it, so the system font loader reads each font file once (`from_bytes_with_index`
+  copies the whole file for every font dictionary of a document).
 - `src/context.rs`: `raw_context()` exposes the calling thread's `fz_context` for direct FFI calls.
 - `src/image.rs`: `Image::from_raw_keep()` wraps an image found in a structured-text page
   (used to save embedded images).

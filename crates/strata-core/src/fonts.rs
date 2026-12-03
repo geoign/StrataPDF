@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use mupdf::{CjkFontOrdering, Font, FontHints, FontLoader};
+use mupdf::{Buffer, CjkFontOrdering, Font, FontHints, FontLoader};
 use parking_lot::Mutex;
 
 #[derive(Clone, Debug)]
@@ -204,25 +204,39 @@ pub fn families() -> &'static [FontFamily] {
     &index().families
 }
 
+/// A font file read into a MuPDF buffer once and shared by every font made from it.
+struct FontFile(Buffer);
+
+// SAFETY: the buffer is never written after it is filled, and MuPDF counts buffer
+// references under its allocation lock, which cloned contexts on all threads share.
+unsafe impl Send for FontFile {}
+unsafe impl Sync for FontFile {}
+
 #[derive(Default)]
 pub struct IndexedFontLoader {
-    data: Mutex<HashMap<Arc<Path>, Arc<Vec<u8>>>>,
+    files: Mutex<HashMap<Arc<Path>, Arc<FontFile>>>,
 }
 
 impl IndexedFontLoader {
+    /// MuPDF asks again for every font dictionary of a document (scanned books often
+    /// carry a fresh `MSMincho` on each page) and keeps each font in its store, which
+    /// does not count a substitute's data. So every font made here shares one buffer
+    /// per file: a copy each (10 MB or more for Japanese faces) filled 24 GB on a
+    /// 1,243-page book. A font is still made per request, because MuPDF writes the
+    /// document's widths and style flags into it.
     fn load_face(&self, f: &Face, name: &str) -> Option<Font> {
-        let data = {
-            let mut cache = self.data.lock();
-            match cache.get(&f.path) {
+        let file = {
+            let mut files = self.files.lock();
+            match files.get(&f.path) {
                 Some(d) => d.clone(),
                 None => {
-                    let d = Arc::new(std::fs::read(&f.path).ok()?);
-                    cache.insert(f.path.clone(), d.clone());
+                    let d = Arc::new(FontFile(Buffer::from_bytes(&std::fs::read(&f.path).ok()?).ok()?));
+                    files.insert(f.path.clone(), d.clone());
                     d
                 }
             }
         };
-        Font::from_bytes_with_index(name, f.index as i32, &data).ok()
+        Font::from_buffer_with_index(name, f.index as i32, &file.0).ok()
     }
 
     fn pick<'a>(faces: &'a [Face], bold: bool, italic: bool) -> &'a Face {
@@ -363,5 +377,17 @@ mod tests {
         assert_eq!(japanese_generic(&normalize("Ryumin-Light-83pv-RKSJ-H")), Some(true));
         assert_eq!(japanese_generic(&normalize("GothicBBB-Medium")), Some(false));
         assert_eq!(japanese_generic(&normalize("Helvetica")), None);
+    }
+
+    #[test]
+    fn fonts_from_one_file_share_its_data() {
+        let loader = IndexedFontLoader::default();
+        let hints = FontHints::default();
+        let (Some(a), Some(b)) = (loader.load_font("MSMincho", hints), loader.load_font("MSMincho", hints)) else {
+            return; // MS Mincho is not installed here
+        };
+        // Two fonts (MuPDF writes per-document widths into each), one buffer.
+        assert_ne!(a.as_raw(), b.as_raw());
+        assert_eq!(unsafe { (*a.as_raw()).buffer }, unsafe { (*b.as_raw()).buffer });
     }
 }
