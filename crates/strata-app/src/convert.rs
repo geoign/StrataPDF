@@ -27,7 +27,13 @@ StrataPDF-cli - convert PDF and other documents to Markdown and/or HTML without 
 
 USAGE:
     StrataPDF-cli convert <INPUT>... [OPTIONS]
+    StrataPDF-cli check <INPUT>... [--json]         report what the text layer is like
+    StrataPDF-cli ocr <INPUT>... (--in-place | -o <DIR>)
+                                                    write the OCR into PDFs
     StrataPDF-cli --help | --version
+
+    'StrataPDF-cli check --help' and 'StrataPDF-cli ocr --help' describe the other two.
+    The rest of this help is about convert.
 
 INPUT:
     PDF, EPUB, XPS/OXPS, CBZ, FB2, Markdown (.md) or text (.txt). Several inputs
@@ -280,7 +286,7 @@ fn parse(argv: Vec<OsString>) -> Result<Option<Args>, String> {
 }
 
 /// Expand `*` and `?` in the file name part (the shells of Windows leave them).
-fn expand(p: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn expand(p: &Path) -> Result<Vec<PathBuf>, String> {
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if !name.contains(['*', '?']) {
         if p.is_dir() {
@@ -321,13 +327,13 @@ fn wildcard(p: &[char], s: &[char]) -> bool {
 
 /// Models loaded on first need and kept for the following inputs.
 #[derive(Default)]
-struct Engines {
+pub(crate) struct Engines {
     ocr: Option<Arc<dyn OcrEngine>>,
     formula: Option<Arc<dyn FormulaEngine>>,
 }
 
 impl Engines {
-    fn ocr(&mut self, device: Device, quiet: bool) -> Result<Arc<dyn OcrEngine>, String> {
+    pub(crate) fn ocr(&mut self, device: Device, quiet: bool) -> Result<Arc<dyn OcrEngine>, String> {
         if let Some(e) = &self.ocr {
             return Ok(e.clone());
         }

@@ -448,6 +448,9 @@ impl Document {
                         return;
                     }
                 };
+                if let Engine::Pdf(pdf) = &eng {
+                    thread_ocr.load_embedded(pdf);
+                }
                 let mut info = read_info(&path_buf, &eng);
                 info.notes = notes;
                 let first = page_size(&eng, 0).unwrap_or(SizeF { w: 595.0, h: 842.0 });

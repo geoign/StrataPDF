@@ -22,6 +22,11 @@ use crate::text::{Block, PageText, TextChar, TextLine};
 /// Resolution pages are rendered at for OCR (the NDLOCR-Lite default).
 pub const OCR_DPI: f32 = 150.0;
 
+/// Key of StrataPDF's entry in the `/PieceInfo` of a page whose OCR text was written
+/// into the file. Its `/Private` stream holds the page's OCR record (a [`PageOcr`] as
+/// JSON), so the file carries its OCR to the next opening, wherever it is moved.
+pub const PIECE_KEY: &str = "StrataPDF";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OcrTextLine {
     /// Page space, points.
@@ -99,6 +104,11 @@ fn quad(r: RectF) -> QuadF {
 }
 
 impl PageOcr {
+    /// Whether the OCR found any text on the page.
+    pub fn has_text(&self) -> bool {
+        self.lines.iter().any(|l| !l.text.trim().is_empty())
+    }
+
     fn blocks(&self) -> Vec<Vec<&OcrTextLine>> {
         let mut out: Vec<Vec<&OcrTextLine>> = Vec::new();
         let mut last_block: Option<Option<u32>> = None;
@@ -360,6 +370,34 @@ impl OcrStore {
         OcrStore { pages: RwLock::new(pages), cache_file, revision: AtomicU64::new(0) }
     }
 
+    /// A store without a disk cache, holding the OCR records written into the file
+    /// (`write_searchable`): for OCR whose result goes into the file itself.
+    pub fn embedded(path: &Path, password: Option<&str>) -> OcrStore {
+        let store = OcrStore { pages: RwLock::new(HashMap::new()), cache_file: None, revision: AtomicU64::new(0) };
+        if let Ok((Engine::Pdf(pdf), _)) = open_engine(path, password) {
+            store.load_embedded(&pdf);
+        }
+        store
+    }
+
+    /// Take in the OCR records written into the pages of a PDF (`save_searchable_pdf`).
+    /// A record fills a page the cache lacks, and replaces a cached page read by other
+    /// models. Not written to the cache: the file itself keeps them.
+    pub(crate) fn load_embedded(&self, pdf: &mupdf::pdf::PdfDocument) {
+        let n = pdf.page_count().unwrap_or(0).max(0);
+        let mut pages = self.pages.write();
+        for p in 0..n {
+            let Some(rec) = read_record(pdf, p) else { continue };
+            let replace = match pages.get(&(p as u32)) {
+                None => true,
+                Some(c) => c.engine != rec.engine && rec.engine == strata_ocr::ndl::ENGINE,
+            };
+            if replace {
+                pages.insert(p as u32, Arc::new(rec));
+            }
+        }
+    }
+
     pub fn get(&self, page: u32) -> Option<Arc<PageOcr>> {
         self.pages.read().get(&page).cloned()
     }
@@ -417,14 +455,6 @@ pub(crate) fn ocr_page(eng: &Engine, page: u32, ocr: &dyn OcrEngine, dpi: f32) -
     })
 }
 
-/// A page whose own text layer cannot be used (so OCR text should be shown).
-pub(crate) fn text_layer_unusable(eng: &Engine, page: u32) -> bool {
-    let Ok(pg) = eng.load_page(page as i32) else { return false };
-    let Ok(b) = pg.bounds() else { return false };
-    let Ok(tp) = pg.to_text_page(reflow_flags()) else { return true };
-    crate::reflow::needs_ocr(&RichPage::from_page(&pg, &tp, b.width(), b.height())).is_some()
-}
-
 /// Whether OCR of `scope` covers a page, and if so whether its text is to replace the
 /// page's own text layer.
 fn ocr_wanted(eng: &Engine, page: u32, scope: OcrScope) -> Option<bool> {
@@ -463,53 +493,64 @@ pub enum OcrEvent {
     Error(String),
 }
 
+/// OCR the pages of `scope` that `store` has not read with this engine (pages read by
+/// another one, or by older models, are read again), reporting through `on`; `Done`
+/// is not sent when cancelled. Returns the pages read. Blocking.
+pub fn ocr_document(
+    path: &Path,
+    password: Option<&str>,
+    scope: OcrScope,
+    engine: &dyn OcrEngine,
+    store: &OcrStore,
+    cancel: &AtomicBool,
+    on: &mut dyn FnMut(OcrEvent),
+) -> Result<Vec<u32>, String> {
+    let (eng, _) = open_engine(path, password).map_err(|e| e.to_string())?;
+    let n = eng.page_count().map_err(|e| e.to_string())?.max(0) as u32;
+    let pages: Vec<(u32, bool)> = (0..n)
+        .filter(|&p| store.get(p).is_none_or(|r| r.engine != engine.name()))
+        .filter_map(|p| ocr_wanted(&eng, p, scope).map(|forced| (p, forced)))
+        .collect();
+    let total = pages.len();
+    on(OcrEvent::Progress { done: 0, total });
+    let mut read = Vec::with_capacity(total);
+    for (i, &(p, forced)) in pages.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(read);
+        }
+        match ocr_page(&eng, p, engine, OCR_DPI) {
+            Ok(mut r) => {
+                r.forced = forced;
+                store.insert(r);
+                read.push(p);
+                on(OcrEvent::Page(p));
+            }
+            Err(e) => on(OcrEvent::Error(format!("{} ページ: {e}", p + 1))),
+        }
+        on(OcrEvent::Progress { done: i + 1, total });
+    }
+    on(OcrEvent::Done { pages: total });
+    Ok(read)
+}
+
 impl Document {
-    /// OCR pages on a background thread. Pages this engine has already read are
-    /// skipped; pages read by another one (older models) are read again.
+    /// OCR pages on a background thread ([`ocr_document`]).
     pub fn run_ocr(&self, scope: OcrScope, engine: Arc<dyn OcrEngine>, cancel: Arc<AtomicBool>) -> Receiver<OcrEvent> {
         let (tx, rx) = unbounded();
         let path = self.info().path.clone();
         let password = self.password();
         let waker = self.waker();
         let store = self.ocr_store().clone();
-        let n = self.page_count();
         std::thread::Builder::new()
             .name("strata-ocr".into())
             .spawn(move || {
-                let eng = match open_engine(&path, password.as_deref()) {
-                    Ok((e, _)) => e,
-                    Err(e) => {
-                        let _ = tx.send(OcrEvent::Error(e.to_string()));
-                        waker();
-                        return;
-                    }
-                };
-                let pages: Vec<(u32, bool)> = (0..n as u32)
-                    .filter(|&p| store.get(p).is_none_or(|r| r.engine != engine.name()))
-                    .filter_map(|p| ocr_wanted(&eng, p, scope).map(|forced| (p, forced)))
-                    .collect();
-                let total = pages.len();
-                let _ = tx.send(OcrEvent::Progress { done: 0, total });
-                waker();
-                for (i, &(p, forced)) in pages.iter().enumerate() {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    match ocr_page(&eng, p, engine.as_ref(), OCR_DPI) {
-                        Ok(mut r) => {
-                            r.forced = forced;
-                            store.insert(r);
-                            let _ = tx.send(OcrEvent::Page(p));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(OcrEvent::Error(format!("{} ページ: {e}", p + 1)));
-                        }
-                    }
-                    let _ = tx.send(OcrEvent::Progress { done: i + 1, total });
+                let mut on = |ev: OcrEvent| {
+                    let _ = tx.send(ev);
                     waker();
+                };
+                if let Err(e) = ocr_document(&path, password.as_deref(), scope, engine.as_ref(), &store, &cancel, &mut on) {
+                    on(OcrEvent::Error(e));
                 }
-                let _ = tx.send(OcrEvent::Done { pages: total });
-                waker();
             })
             .ok();
         rx
@@ -525,11 +566,6 @@ fn apply_vec(m: &mupdf::Matrix, x: f32, y: f32) -> (f32, f32) {
 fn apply_pt(m: &mupdf::Matrix, x: f32, y: f32) -> (f32, f32) {
     let (vx, vy) = apply_vec(m, x, y);
     (vx + m.e, vy + m.f)
-}
-
-/// Advance of a character in ems for the (proportional) Adobe-Japan1 font.
-fn em_width(c: char) -> f32 {
-    if (c as u32) >= 0x2E80 { 1.0 } else { 0.5 }
 }
 
 fn utf16_hex(s: &str) -> String {
@@ -559,8 +595,10 @@ fn text_layer(o: &PageOcr, inv: &mupdf::Matrix) -> String {
             let (ux, uy) = apply_vec(inv, 1.0, 0.0);
             ("StrataOcrH", dx * size * s_adv, dy * size * s_adv, ux * size, uy * size, apply_pt(inv, b.x0 + size * 0.12, b.y0))
         } else {
+            // The font has no widths (/W): every glyph advances 1 em (/DW 1000) in any
+            // reader, Latin letters too, so the line is scaled to its box by count.
             let size = b.height().max(0.1);
-            let ems: f32 = text.chars().map(em_width).sum::<f32>().max(0.5);
+            let ems = text.chars().count().max(1) as f32;
             let xs = b.width() / (ems * size);
             ("StrataOcrH", e1x * size * xs, e1y * size * xs, e2x * size, e2y * size, apply_pt(inv, b.x0, b.y1 - size * 0.12))
         };
@@ -570,11 +608,114 @@ fn text_layer(o: &PageOcr, inv: &mupdf::Matrix) -> String {
     s
 }
 
-fn add_text_layer(pdf: &mut mupdf::pdf::PdfDocument, page: u32, o: &PageOcr, font: &mupdf::pdf::PdfObject) -> Result<(), mupdf::Error> {
+/// Now as a PDF date (UTC), for `/LastModified`.
+fn pdf_date_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (H. Hinnant's days_from_civil inverted).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("D:{y:04}{m:02}{d:02}{:02}{:02}{:02}Z", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+/// The OCR record StrataPDF wrote into page `p` ([`PIECE_KEY`]), if any.
+fn read_record(pdf: &mupdf::pdf::PdfDocument, p: i32) -> Option<PageOcr> {
+    let pobj = pdf.find_page(p).ok()?;
+    let pi = pobj.get_dict("PieceInfo").ok()??;
+    let pi = pi.resolve().ok()?.unwrap_or(pi);
+    let entry = pi.get_dict(PIECE_KEY).ok()??;
+    let entry = entry.resolve().ok()?.unwrap_or(entry);
+    let data = entry.get_dict("Private").ok()??.read_stream().ok()?;
+    let mut rec: PageOcr = serde_json::from_slice(&data).ok()?;
+    rec.page = p as u32;
+    rec.forced = true;
+    Some(rec)
+}
+
+/// Store the page's OCR record under its `/PieceInfo` ([`PIECE_KEY`]), replacing an
+/// earlier one. Recorded as `forced`: the text layer of the page is this OCR text now,
+/// and the record (with its blocks and regions) reads better than the layer.
+fn embed_record(pdf: &mut mupdf::pdf::PdfDocument, pobj: &mut mupdf::pdf::PdfObject, o: &PageOcr) -> Result<(), mupdf::Error> {
     use mupdf::pdf::PdfObject;
+    let rec = PageOcr { forced: true, ..o.clone() };
+    let json = serde_json::to_vec(&rec).unwrap_or_default();
+    let stream = pdf.add_stream(&mupdf::Buffer::from_bytes(&json)?, None, false)?;
+    let date = pdf_date_now();
+    let mut entry = pdf.new_dict()?;
+    entry.dict_put("LastModified", PdfObject::new_string(&date)?)?;
+    entry.dict_put("Private", stream)?;
+    match pobj.get_dict("PieceInfo")? {
+        Some(pi) => {
+            let mut pi = pi.resolve()?.unwrap_or(pi);
+            pi.dict_put(PIECE_KEY, entry)?;
+        }
+        None => {
+            let mut pi = pdf.new_dict()?;
+            pi.dict_put(PIECE_KEY, entry)?;
+            pobj.dict_put("PieceInfo", pi)?;
+        }
+    }
+    // (A page with /PieceInfo must have /LastModified.)
+    pobj.dict_put("LastModified", PdfObject::new_string(&date)?)?;
+    Ok(())
+}
+
+/// Resolution at which a page is drawn to check that taking out its hidden text
+/// leaves it as it was.
+const CHECK_DPI: f32 = 100.0;
+
+/// Page `page` drawn in gray at [`CHECK_DPI`].
+fn render_gray(pdf: &mupdf::pdf::PdfDocument, page: u32) -> Result<(u32, u32, Vec<u8>), mupdf::Error> {
+    let pg = pdf.load_page(page as i32)?;
+    let s = CHECK_DPI / 72.0;
+    let pm = pg.to_pixmap(&mupdf::Matrix::new_scale(s, s), &mupdf::Colorspace::device_gray(), false, false)?;
+    Ok((pm.width(), pm.height(), pm.samples().to_vec()))
+}
+
+/// Two drawings of a page agree (up to faint anti-aliasing).
+fn same_drawing(a: &(u32, u32, Vec<u8>), b: &(u32, u32, Vec<u8>)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2.len() == b.2.len() && a.2.iter().zip(&b.2).all(|(x, y)| x.abs_diff(*y) <= 24)
+}
+
+/// A content stream holding `body` within q/Q.
+fn wrapped(pdf: &mut mupdf::pdf::PdfDocument, body: &[u8]) -> Result<mupdf::pdf::PdfObject, mupdf::Error> {
+    let mut b = Vec::with_capacity(body.len() + 8);
+    b.extend_from_slice(b"q\n");
+    b.extend_from_slice(body);
+    b.extend_from_slice(b"\nQ\n");
+    pdf.add_stream(&mupdf::Buffer::from_bytes(&b)?, None, false)
+}
+
+/// What [`add_text_layer`] did to the page's own text.
+#[derive(Clone, Copy, Debug, Default)]
+struct LayerChange {
+    removed: crate::pdfcontent::Removed,
+    /// Hidden text left in place because taking it out changed how the page looks.
+    left: usize,
+}
+
+/// Give page `page` the OCR text as an invisible text layer and store the OCR record
+/// with it. When the OCR replaces the page's text (`forced`: another program's OCR, or
+/// ours from an earlier save), the hidden text the page has is taken out first (see
+/// [`crate::pdfcontent`]), as long as the page then draws as before: all of it, else
+/// the invisible text alone, else none. A page on which the OCR found no text only
+/// gets the record, so that it is not read again.
+fn add_text_layer(pdf: &mut mupdf::pdf::PdfDocument, page: u32, o: &PageOcr, font: &mupdf::pdf::PdfObject) -> Result<LayerChange, mupdf::Error> {
+    use crate::pdfcontent::{Hidden, page_contents, page_resources, strip_hidden_text};
     let mut pobj = pdf.find_page(page as i32)?;
+    if !o.has_text() {
+        embed_record(pdf, &mut pobj, o)?;
+        return Ok(LayerChange::default());
+    }
     let ctm = pobj.page_ctm()?;
-    let Some(inv) = ctm.invert() else { return Ok(()) };
+    let Some(inv) = ctm.invert() else { return Ok(LayerChange::default()) };
     // Resources: the page gets its own dictionary if it only inherits one.
     // (`try_clone` deep-copies, so dictionaries are completed before insertion.)
     let own = pobj.get_dict("Resources")?;
@@ -601,32 +742,131 @@ fn add_text_layer(pdf: &mut mupdf::pdf::PdfDocument, page: u32, o: &PageOcr, fon
         pobj.dict_put("Resources", res)?;
     }
 
-    // Wrap existing content in q/Q so its graphics state cannot leak into ours.
-    let mut stream = |data: &str| -> Result<PdfObject, mupdf::Error> {
-        let buf = mupdf::Buffer::from_bytes(data.as_bytes())?;
-        pdf.add_stream(&buf, None, true)
-    };
-    let q = stream("q\n")?;
-    let big_q = stream("Q\n")?;
-    let layer = stream(&text_layer(o, &inv))?;
-    let mut contents = pdf.new_array()?;
-    contents.array_push(q)?;
-    if let Some(old) = pobj.get_dict("Contents")? {
-        let resolved = old.resolve()?.unwrap_or(old.try_clone()?);
-        if resolved.is_array()? {
-            for i in 0..resolved.len()? as i32 {
-                if let Some(item) = resolved.get_array(i)? {
-                    contents.array_push(item)?;
-                }
+    let original = if o.forced { page_contents(&pobj)? } else { Vec::new() };
+    let resources = page_resources(&pobj);
+    let all = strip_hidden_text(&original, &resources, Hidden::All);
+    let mut change = LayerChange::default();
+    let mut contents = None;
+    if all.1.total() > 0 {
+        let old = pobj.get_dict("Contents")?;
+        let before = render_gray(pdf, page)?;
+        let hidden = all.1.total();
+        let invisible = strip_hidden_text(&original, &resources, Hidden::Invisible);
+        let mut tries = vec![all];
+        if invisible.1.total() > 0 && invisible.1 != tries[0].1 {
+            tries.push(invisible);
+        }
+        for (kept, removed) in tries {
+            let mut arr = pdf.new_array()?;
+            arr.array_push(wrapped(pdf, &kept)?)?;
+            pobj.dict_put("Contents", arr.try_clone()?)?;
+            if same_drawing(&before, &render_gray(pdf, page)?) {
+                change.removed = removed;
+                contents = Some(arr);
+                break;
             }
-        } else {
-            contents.array_push(old)?;
+        }
+        change.left = hidden - change.removed.total();
+        if contents.is_none() {
+            match old {
+                Some(old) => pobj.dict_put("Contents", old)?,
+                None => pobj.dict_delete("Contents")?,
+            }
         }
     }
-    contents.array_push(big_q)?;
-    contents.array_push(layer)?;
+    let mut contents = match contents {
+        Some(c) => c,
+        None => {
+            // The content streams stay as they are, wrapped in q/Q so that their graphics
+            // state cannot leak into ours.
+            let mut c = pdf.new_array()?;
+            c.array_push(pdf.add_stream(&mupdf::Buffer::from_bytes(b"q\n")?, None, false)?)?;
+            if let Some(old) = pobj.get_dict("Contents")? {
+                let resolved = old.resolve()?.unwrap_or(old.try_clone()?);
+                if resolved.is_array()? {
+                    for i in 0..resolved.len()? as i32 {
+                        if let Some(item) = resolved.get_array(i)? {
+                            c.array_push(item)?;
+                        }
+                    }
+                } else {
+                    c.array_push(old)?;
+                }
+            }
+            c.array_push(pdf.add_stream(&mupdf::Buffer::from_bytes(b"Q\n")?, None, false)?)?;
+            c
+        }
+    };
+    contents.array_push(pdf.add_stream(&mupdf::Buffer::from_bytes(text_layer(o, &inv).as_bytes())?, None, false)?)?;
     pobj.dict_put("Contents", contents)?;
-    Ok(())
+    embed_record(pdf, &mut pobj, o)?;
+    Ok(change)
+}
+
+/// Whether page `p` takes the OCR text as its text layer: when its own is unusable,
+/// or when the OCR replaces it (`forced`) on a scan. A born-digital page OCR'd on
+/// request keeps its own text alone (search would find everything twice).
+fn takes_layer(eng: &Engine, p: u32, forced: bool) -> bool {
+    let Ok(pg) = eng.load_page(p as i32) else { return false };
+    let Ok(b) = pg.bounds() else { return false };
+    let Ok(tp) = pg.to_text_page(reflow_flags()) else { return true };
+    let rich = RichPage::from_page(&pg, &tp, b.width(), b.height());
+    crate::reflow::needs_ocr(&rich).is_some() || (forced && crate::reflow::scanned_with_text(&rich))
+}
+
+/// What [`write_searchable`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchableReport {
+    /// Pages that got an OCR text layer.
+    pub pages: usize,
+    /// Pages on which the OCR found no text: they keep their content and only get the
+    /// OCR record.
+    pub empty: usize,
+    /// Of those, pages whose earlier hidden text was taken out.
+    pub replaced: usize,
+    /// Pages that kept some hidden text, because taking it out changed how they look.
+    pub kept_hidden: usize,
+    /// Text-showing operators taken out, by why their text was hidden.
+    pub removed: crate::pdfcontent::Removed,
+}
+
+/// Write `src` to `dest` with the OCR text of `store` as an invisible text layer on
+/// every OCR'd page whose own text layer is unusable, and on every scan whose text the
+/// OCR replaces (`forced`), whose old hidden text is taken out first; with `only`, on
+/// those of its pages alone ([`add_text_layer`]). Each such page also keeps its OCR record ([`PIECE_KEY`]),
+/// which StrataPDF reads on opening the file, so the OCR is never needed again.
+/// Encryption is removed. Blocking. `dest` must not be `src`.
+pub fn write_searchable(src: &Path, password: Option<&str>, store: &OcrStore, only: Option<&[u32]>, dest: &Path) -> Result<SearchableReport, String> {
+    let (eng, _) = open_engine(src, password).map_err(|e| e.to_string())?;
+    let n = eng.page_count().map_err(|e| e.to_string())?.max(0) as u32;
+    let pages: Vec<u32> = (0..n)
+        .filter(|p| only.is_none_or(|o| o.contains(p)))
+        .filter(|&p| store.get(p).is_some_and(|o| takes_layer(&eng, p, o.forced)))
+        .collect();
+    let Engine::Pdf(mut pdf) = eng else { return Err("PDF 以外の形式にはテキスト層を追加できません".into()) };
+    let e = |e: mupdf::Error| e.to_string();
+    let font = mupdf::Font::new_cjk(mupdf::CjkFontOrdering::AdobeJapan).map_err(e)?;
+    let fonts = pdf.add_cjk_font(&font, mupdf::CjkFontOrdering::AdobeJapan, mupdf::WriteMode::Horizontal, false).map_err(e)?;
+    let mut report = SearchableReport::default();
+    for &p in &pages {
+        if let Some(o) = store.get(p) {
+            let c = add_text_layer(&mut pdf, p, &o, &fonts).map_err(|err| format!("{} ページ: {err}", p + 1))?;
+            if !o.has_text() {
+                report.empty += 1;
+                continue;
+            }
+            report.pages += 1;
+            report.replaced += usize::from(c.removed.total() > 0);
+            report.kept_hidden += usize::from(c.left > 0);
+            report.removed.invisible += c.removed.invisible;
+            report.removed.transparent += c.removed.transparent;
+            report.removed.covered += c.removed.covered;
+        }
+    }
+    let mut opts = mupdf::pdf::PdfWriteOptions::default();
+    opts.set_garbage_level(1).set_compress(true).set_encryption(mupdf::pdf::Encryption::None);
+    pdf.save_with_options(&dest.to_string_lossy(), opts).map_err(e)?;
+    Ok(report)
 }
 
 impl Document {
@@ -650,27 +890,135 @@ impl Document {
         crate::ocrq::LayerQuality::assess_document(&texts, self.page_count())
     }
 
-    /// Save a copy with an invisible text layer on every OCR'd page whose own
-    /// text layer is unusable, so the file becomes searchable elsewhere.
-    /// Encryption is removed. Blocking: call from a background thread.
+    /// Save a copy that is searchable elsewhere; see [`write_searchable`].
+    /// Returns the number of pages that got a text layer.
     pub fn save_searchable_pdf(&self, dest: &Path) -> Result<usize, String> {
-        let (eng, _) = open_engine(&self.info().path, self.password().as_deref()).map_err(|e| e.to_string())?;
-        let store = self.ocr_store().clone();
-        let n = self.page_count() as u32;
-        let pages: Vec<u32> = (0..n).filter(|&p| store.get(p).is_some_and(|o| !o.lines.is_empty()) && text_layer_unusable(&eng, p)).collect();
-        let Engine::Pdf(mut pdf) = eng else { return Err("PDF 以外の形式にはテキスト層を追加できません".into()) };
-        let e = |e: mupdf::Error| e.to_string();
-        let font = mupdf::Font::new_cjk(mupdf::CjkFontOrdering::AdobeJapan).map_err(e)?;
-        let fh = pdf.add_cjk_font(&font, mupdf::CjkFontOrdering::AdobeJapan, mupdf::WriteMode::Horizontal, false).map_err(e)?;
-        let fonts = fh;
-        for &p in &pages {
-            if let Some(o) = store.get(p) {
-                add_text_layer(&mut pdf, p, &o, &fonts).map_err(|err| format!("{} ページ: {err}", p + 1))?;
+        self.write_searchable_pdf(dest).map(|r| r.pages)
+    }
+
+    /// [`write_searchable`] of this document and its OCR results. Blocking: call from
+    /// a background thread. `dest` must not be the open file.
+    pub fn write_searchable_pdf(&self, dest: &Path) -> Result<SearchableReport, String> {
+        write_searchable(&self.info().path, self.password().as_deref(), self.ocr_store(), None, dest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mupdf::pdf::{PdfDocument, PdfObject};
+    use mupdf::{Buffer, Colorspace, Font, Image, Pixmap, SimpleFontEncoding};
+
+    #[test]
+    fn pdf_dates() {
+        let s = super::pdf_date_now();
+        assert_eq!(s.len(), 17);
+        assert!(s.starts_with("D:20") && s.ends_with('Z'));
+    }
+
+    /// A 600 x 800 page drawing `content` with a gray page image (`/Im0`), Helvetica
+    /// (`/F1`) and a graphics state of fill alpha 0 (`/Clear`).
+    fn scan_page(pdf: &mut PdfDocument, content: &str) {
+        let mut pm = Pixmap::new_with_w_h(&Colorspace::device_gray(), 60, 80, false).unwrap();
+        pm.samples_mut().fill(230);
+        pm.samples_mut()[20 * 60 + 10..20 * 60 + 50].fill(20);
+        let img = pdf.add_image(&Image::from_pixmap(&pm).unwrap()).unwrap();
+        let font = pdf.add_simple_font(&Font::new("Helvetica").unwrap(), SimpleFontEncoding::Latin).unwrap();
+        let mut clear = pdf.new_dict().unwrap();
+        clear.dict_put("ca", PdfObject::new_real(0.0).unwrap()).unwrap();
+        let mut res = pdf.new_dict().unwrap();
+        for (key, name, val) in [("XObject", "Im0", img), ("Font", "F1", font), ("ExtGState", "Clear", clear)] {
+            let mut d = pdf.new_dict().unwrap();
+            d.dict_put(name, val).unwrap();
+            res.dict_put(key, d).unwrap();
+        }
+        let n = pdf.page_count().unwrap();
+        pdf.new_page((600.0f32, 800.0f32)).unwrap();
+        let stream = pdf.add_stream(&Buffer::from_bytes(content.as_bytes()).unwrap(), None, false).unwrap();
+        let mut page = pdf.find_page(n).unwrap();
+        page.dict_put("Resources", res).unwrap();
+        page.dict_put("Contents", stream).unwrap();
+    }
+
+    fn line(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> OcrTextLine {
+        OcrTextLine { bbox: RectF { x0, y0, x1, y1 }, text: text.into(), vertical: false, block: None, kind: None }
+    }
+
+    /// Lines of text of a page: (text, left of the first character, right of the last).
+    fn text_lines(pdf: &mupdf::Document, page: i32) -> Vec<(String, f32, f32)> {
+        let tp = pdf.load_page(page).unwrap().to_text_page(mupdf::TextPageFlags::empty()).unwrap();
+        let mut out = Vec::new();
+        for b in tp.blocks() {
+            for l in b.lines() {
+                let cs: Vec<_> = l.chars().collect();
+                let (Some(first), Some(last)) = (cs.first(), cs.last()) else { continue };
+                out.push((cs.iter().filter_map(|c| c.char()).collect::<String>().trim().to_string(), first.quad().ul.x, last.quad().ur.x));
             }
         }
-        let mut opts = mupdf::pdf::PdfWriteOptions::default();
-        opts.set_garbage_level(1).set_compress(true).set_encryption(mupdf::pdf::Encryption::None);
-        pdf.save_with_options(&dest.to_string_lossy(), opts).map_err(e)?;
-        Ok(pages.len())
+        out
+    }
+
+    #[test]
+    fn searchable_layer_replaces_hidden_text() {
+        let dir = std::env::temp_dir().join(format!("strata-searchable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dest) = (dir.join("scan.pdf"), dir.join("out.pdf"));
+        let mut pdf = PdfDocument::new();
+        // Another program's OCR text under the page image, invisible over it, and
+        // fully transparent over it; a stamp in the bottom margin stays.
+        scan_page(
+            &mut pdf,
+            concat!(
+                "BT /F1 12 Tf 100 600 Td (under) Tj ET q 600 0 0 800 0 0 cm /Im0 Do Q\n",
+                "q BT /F1 12 Tf 3 Tr 100 500 Td (invisible) Tj ET Q q /Clear gs BT /F1 12 Tf 100 400 Td (clear) Tj ET Q\n",
+                "BT /F1 8 Tf 20 20 Td (stamp) Tj ET",
+            ),
+        );
+        // Text before an image that does not reach it: taking it out would show, so
+        // only the invisible text goes.
+        scan_page(&mut pdf, "BT /F1 12 Tf 100 100 Td (margin) Tj ET q 600 0 0 600 0 200 cm /Im0 Do Q BT /F1 12 Tf 3 Tr 100 500 Td (inv) Tj ET");
+        // A page without a usable text layer, whose few hidden words stay (the OCR adds
+        // to the page, it does not replace another program's), and one where the OCR
+        // finds no text at all.
+        scan_page(&mut pdf, "BT /F1 12 Tf 100 600 Td (mark) Tj ET q 600 0 0 800 0 0 cm /Im0 Do Q");
+        scan_page(&mut pdf, "q 600 0 0 800 0 0 cm /Im0 Do Q");
+        pdf.save(src.to_str().unwrap()).unwrap();
+
+        let store = OcrStore::embedded(&src, None);
+        assert!(store.is_empty());
+        for p in 0..4 {
+            let lines = if p == 3 { Vec::new() } else { vec![line("Hello OCR text", 100.0, 100.0, 400.0, 120.0)] };
+            store.insert(PageOcr { page: p, forced: p < 2, engine: "test".into(), vertical: false, lines, regions: Vec::new() });
+        }
+        let r = write_searchable(&src, None, &store, None, &dest).unwrap();
+        assert_eq!((r.pages, r.empty, r.replaced, r.kept_hidden), (3, 1, 2, 1));
+        assert_eq!(r.removed, crate::pdfcontent::Removed { invisible: 2, transparent: 1, covered: 1 });
+
+        let (a, b) = (mupdf::Document::open(src.to_str().unwrap()).unwrap(), mupdf::Document::open(dest.to_str().unwrap()).unwrap());
+        let (Ok(Engine::Pdf(before)), Ok(Engine::Pdf(after))) = (open_engine(&src, None).map(|e| e.0), open_engine(&dest, None).map(|e| e.0)) else { panic!() };
+        for p in 0..4 {
+            assert!(same_drawing(&render_gray(&before, p).unwrap(), &render_gray(&after, p).unwrap()), "page {p} draws differently");
+        }
+        let t0 = text_lines(&b, 0);
+        let texts: Vec<&str> = t0.iter().map(|l| l.0.as_str()).collect();
+        assert!(texts.contains(&"Hello OCR text") && texts.contains(&"stamp"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("under") || t.contains("invisible") || t.contains("clear")), "{texts:?}");
+        // The line fills its box: every glyph of the font advances 1 em.
+        let (_, x0, x1) = t0.iter().find(|l| l.0 == "Hello OCR text").unwrap();
+        assert!((x0 - 100.0).abs() < 1.0 && (x1 - 400.0).abs() < 1.0, "{x0} {x1}");
+        let t1: Vec<String> = text_lines(&b, 1).into_iter().map(|l| l.0).collect();
+        assert!(t1.contains(&"margin".to_string()) && !t1.contains(&"inv".to_string()), "{t1:?}");
+        assert!(text_lines(&a, 0).iter().any(|l| l.0 == "invisible"));
+        let t2: Vec<String> = text_lines(&b, 2).into_iter().map(|l| l.0).collect();
+        assert!(t2.contains(&"mark".to_string()) && t2.contains(&"Hello OCR text".to_string()), "{t2:?}");
+        assert!(text_lines(&b, 3).is_empty());
+
+        // The file carries its OCR: the records come back, as replacing the page's text.
+        let back = OcrStore::embedded(&dest, None);
+        assert_eq!(back.len(), 4);
+        assert!(back.get(3).is_some_and(|o| !o.has_text()));
+        let rec = back.get(0).unwrap();
+        assert!(rec.forced && rec.lines[0].text == "Hello OCR text");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

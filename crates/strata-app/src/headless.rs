@@ -1,6 +1,7 @@
 //! Headless use of the app's executable: `StrataPDF.exe --headless convert ...`,
 //! `StrataPDF.exe convert ...` and `StrataPDF.exe --help` run the converter
-//! (`convert.rs`) on the caller's console or pipes, without a window.
+//! (`convert.rs`), and `check` and `ocr` the text-layer commands (`ocrcmd.rs`), on the
+//! caller's console or pipes, without a window.
 //!
 //! StrataPDF.exe is a GUI-subsystem program, so PowerShell and cmd do not wait
 //! for it. The console program StrataPDF-cli.exe (`crates/strata-cli`) is a small
@@ -15,11 +16,14 @@ pub fn run(args: &[OsString]) -> Option<i32> {
     let first = args.first()?.to_str()?;
     let rest = match first {
         "--headless" => &args[1..],
-        "convert" | "export" | "--help" | "-h" | "/?" | "--version" | "-V" => args,
+        "convert" | "export" | "check" | "ocr" | "--help" | "-h" | "/?" | "--version" | "-V" => args,
         _ => return None,
     };
     attach_console();
-    Some(crate::convert::run(rest.to_vec()))
+    match rest.first().and_then(|a| a.to_str()) {
+        Some("check" | "ocr") => Some(crate::ocrcmd::run(rest.to_vec())),
+        _ => Some(crate::convert::run(rest.to_vec())),
+    }
 }
 
 /// A GUI-subsystem process has no console: borrow the caller's, unless its

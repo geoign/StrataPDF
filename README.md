@@ -66,6 +66,8 @@ OCR と数式のモデルは、初めて使うときに GitHub と Hugging Face 
 .\StrataPDF-cli.exe convert paper.pdf --to md,html     # Markdown と HTML を同時に
 .\StrataPDF-cli.exe convert *.pdf --to both -o out     # まとめて変換
 .\StrataPDF-cli.exe convert scan.pdf --ocr needed      # スキャンのページを OCR してから
+.\StrataPDF-cli.exe check *.pdf                        # OCR が要る PDF を探す
+.\StrataPDF-cli.exe ocr *.pdf --in-place               # OCR を PDF に書き込み、どこでも検索できるように
 ```
 
 オプションの一覧は `StrataPDF-cli.exe --help`、詳しい説明は [docs/CLI.md](docs/CLI.md)（配布版では `CLI.md`）にある。
@@ -119,7 +121,7 @@ pwsh tools\uninstall.ps1         # 登録を解除（-RemoveFiles で配置フ�
 |---|---|
 | `crates/strata-core` | MuPDF のラッパー。文書スレッド、タイル描画プール、構造化テキスト、リフロー、注釈、表の取り出し |
 | `crates/strata-app` | GUI 本体（egui と wgpu、テキスト表示は WebView2）。タブ、分割表示、見開き |
-| `crates/strata-cli` | `StrataPDF-cli.exe`：変換（`StrataPDF.exe --headless`、本体は `strata-app/src/convert.rs`）をコンソールから呼ぶ窓口 |
+| `crates/strata-cli` | `StrataPDF-cli.exe`：変換と OCR の書き込み（`StrataPDF.exe --headless`、本体は `strata-app/src/convert.rs` と `ocrcmd.rs`）をコンソールから呼ぶ窓口 |
 | `crates/strata-ocr` | OCR（NDLOCR-Lite の移植）と数式認識（Pix2Text MFR） |
 | `crates/strata-translate` | 翻訳の送信先の実装、キャッシュ |
 | `vendor/mupdf` | `mupdf` クレートのパッチ版。差分は `vendor/PATCHES.md` |

@@ -6,6 +6,7 @@ mod headless;
 mod instance;
 mod layout;
 mod ocr_ui;
+mod ocrcmd;
 mod print;
 mod reflow_view;
 mod text_font;

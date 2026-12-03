@@ -26,6 +26,8 @@ StrataPDF-cli.exe convert *.pdf --to both -o out        # many files (wildcards 
 StrataPDF-cli.exe convert scan.pdf --ocr needed         # OCR pages without a text layer (Japanese OK)
 StrataPDF-cli.exe convert paper.pdf --latex             # display formulas as LaTeX
 StrataPDF-cli.exe convert paper.pdf --stdout -q         # Markdown on stdout
+StrataPDF-cli.exe check *.pdf --json                    # which PDFs lack a usable text layer
+StrataPDF-cli.exe ocr *.pdf --in-place --json           # write the OCR into them (searchable anywhere)
 ```
 
 Things to know:
@@ -36,6 +38,10 @@ Things to know:
   Exit status: 0 ok, 1 some input failed, 2 usage error.
 - Without `--ocr`, scanned pages stay images and stderr warns how many. OCR and `--latex`
   download their models on first use (into `%LOCALAPPDATA%\StrataPDF\data\models`).
+- `ocr` writes the OCR text into the PDF as an invisible layer plus StrataPDF's OCR record
+  (`/PieceInfo /StrataPDF`), so the file never needs OCR again; other programs' poor OCR
+  text is taken out first, only if the page then looks exactly the same. Use `-o DIR` to
+  write copies instead of `--in-place`.
 - With `--stdout` in PowerShell, set `[Console]::OutputEncoding = [Text.Encoding]::UTF8`
   first, or Japanese text is garbled. Writing files avoids the issue.
 

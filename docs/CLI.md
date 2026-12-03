@@ -15,8 +15,12 @@ StrataPDF-cli.exe convert paper.pdf --to md,html       # Markdown と HTML を�
 StrataPDF-cli.exe convert *.pdf --to both -o out       # フォルダー内の PDF をまとめて
 StrataPDF-cli.exe convert scan.pdf --ocr needed        # 文字の層がないページを OCR してから
 StrataPDF-cli.exe convert paper.pdf --stdout           # Markdown を標準出力へ
+StrataPDF-cli.exe check *.pdf                          # OCR が要る PDF を探す
+StrataPDF-cli.exe ocr *.pdf --in-place                 # OCR を PDF に書き込む
 StrataPDF-cli.exe --help                               # 全オプション
 ```
+
+`check` と `ocr` は後の節「文字層の点検と OCR の書き込み」で説明する。
 
 ## 入力
 
@@ -84,6 +88,7 @@ OCR の文字も置き換える。`all` はすべてのページを読む。OCR 
 ただし、アプリで OCR 済みのファイルなら、その結果を `--ocr off` でも使う。OCR の結果はファイルごとに
 `%LOCALAPPDATA%\StrataPDF\data\ocr` に保存され、アプリと CLI で共有する。`--ocr` を付けて実行しても、
 今のモデルで読み終えているページは読み直さない。範囲に入るページのうち、前の版のモデルで読んだものは読み直す。
+`ocr` コマンドで OCR を書き込んだ PDF は、ファイルに入っている記録をそのまま使う。
 
 OCR と `--latex` のモデルは、初めて使うときに GitHub と Hugging Face から
 `%LOCALAPPDATA%\StrataPDF\data\models` に取得する。取得中は標準エラー出力に大きさを示す。
@@ -95,6 +100,55 @@ OCR と `--latex` のモデルは、初めて使うときに GitHub と Hugging 
 | 0 | すべての入力を変換した |
 | 1 | 変換に失敗した入力がある（ほかの入力は続けて変換する） |
 | 2 | オプションの誤り |
+
+## 文字層の点検と OCR の書き込み（check / ocr）
+
+文献の山から OCR が要る PDF を探し、内蔵 OCR の結果を PDF そのものに書き込むためのコマンドが二つある。
+
+```powershell
+StrataPDF-cli.exe check papers\*.pdf                   # 1 ファイル 1 行で文字層の状態
+StrataPDF-cli.exe check papers\*.pdf --json            # 同じものを JSON Lines で
+StrataPDF-cli.exe ocr scan.pdf -o out                  # out\scan.pdf に OCR を書き込む
+StrataPDF-cli.exe ocr papers\*.pdf --in-place          # 元のファイルを置き換える
+```
+
+`check` はページごとに文字層を判定し、次の数を出す。
+
+| 種類 | 意味 |
+|---|---|
+| `no-text` | 文字のないスキャン |
+| `broken-font` | フォントに ToUnicode がなく、文字を復元できない |
+| `foreign-ocr` | 他のプログラムの OCR の文字が付いたスキャン（`poor` はそのうちほとんど読めないページ） |
+| `strata-ocr` | StrataPDF の OCR を書き込み済みのページ |
+
+最後に、`ocr` が何をするか（`-> ocr --scope needed` など）か、何も要らなければ `ok` を出す。
+他の OCR の品質は、テキスト表示の判定（英文 4%・和文 1% を超える誤認識）と同じである。
+
+`ocr` は、読むべきページを NDLOCR-Lite で読み、その文字を見えないテキスト層として PDF に書き込む。
+どの PDF リーダーでも検索とコピーができるようになる。各ページには StrataPDF の OCR の記録
+（`/PieceInfo /StrataPDF`）も入れるので、StrataPDF は次に開いたとき読み直さない。ファイルを移しても
+名前を変えても同じである。ページの画像は変えない。
+
+- 範囲は `--scope` で選ぶ。既定の `auto` は `check` の勧めに従う。文書全体の他の OCR が悪ければ
+  `scans`（スキャンのページをすべて読み直す）、一部のページだけが要るなら `needed`
+  （文字なし・壊れたフォント・ほとんど読めない OCR のページ）である。`all` は全ページを読む。
+- 他のプログラムの OCR を置き換えるページでは、その隠し文字を先に除く。描画モード 3 の文字、
+  不透明度 0 で描いた文字（HathiTrust）、ページ画像の下に描いた文字（一部の出版社）が対象で、
+  除いたあともページの見た目が一字も変わらないこと（描き直して比べる）を確かめてから採る。
+  見た目が変わるときは除かずに残し、`kept_hidden` に数える。
+- OCR が文字を見つけなかったページ（図だけのページなど）には記録だけを入れる。
+- 読み終えたページは飛ばすので、もう一度実行しても何もしない。
+- `--in-place` は元のファイルを置き換え、更新時刻は元のまま残す。新しいファイルを隣に書いて、
+  開けること・ページ数が同じこと・書き込んだページが読めることを確かめてから置き換える。
+  `-o <フォルダー>` は変わる入力だけを同じ名前で書き出す。どちらか一方を必ず指定する。
+- 暗号化は外して書き出す。OCR の結果はディスクのキャッシュに保存しない（ファイル自身が持つ）。
+
+標準出力には 1 入力 1 行で結果を出す（`--json` なら JSON）。JSON の主な項目は `result`
+（`written`・`ok`＝何も要らない・`unchanged`＝読むページがなかった）、`ocr_pages`（読んだページ数）、
+`layer_pages`（テキスト層を足したページ数）、`empty_pages`、`replaced`（他の OCR を除いたページ数）、
+`kept_hidden`、`findings_after`（書き込み後の `check` の判定）。オプションは `--scope`、`--in-place`、
+`-o`、`--ocr-device`、`--json`、`--password`、`-q` で、`StrataPDF-cli.exe ocr --help` に一覧がある。
+終了コードは `convert` と同じ。
 
 ## StrataPDF.exe から呼ぶ場合
 
