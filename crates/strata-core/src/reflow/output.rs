@@ -88,7 +88,7 @@ fn guard_line(s: &str) -> String {
         '-' | '+' | '*' | '=' | '~' => rest.is_empty() || rest.starts_with(char::is_whitespace) || t.chars().all(|c| c == first || c.is_whitespace()),
         c if c.is_ascii_digit() => {
             let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
-            digits <= 9 && t[digits..].starts_with(['.', ')']) && t[digits + 1..].starts_with(char::is_whitespace)
+            digits <= 9 && t[digits..].starts_with(['.', ')']) && (t[digits + 1..].is_empty() || t[digits + 1..].starts_with(char::is_whitespace))
         }
         _ => false,
     };
@@ -288,13 +288,17 @@ pub fn spans_md(spans: &[Span]) -> String {
             continue;
         }
         // Spans with the same emphasis and link are written as one run: markers for each
-        // span would touch ("*a**b*", "**a****b**") and read as other emphasis.
+        // span would touch ("*a**b*", "**a****b**") and read as other emphasis. Links to
+        // pages of the PDF are not written, so they do not split a run.
+        fn link(s: &Span) -> Option<&str> {
+            s.link.as_deref().filter(|l| !l.starts_with('#'))
+        }
         let mut j = i + 1;
         while j < spans.len()
             && !spans[j].style.math
             && spans[j].style.bold == s.style.bold
             && spans[j].style.italic == s.style.italic
-            && spans[j].link == s.link
+            && link(&spans[j]) == link(s)
         {
             j += 1;
         }
@@ -833,6 +837,10 @@ mod tests {
         assert_eq!(spans_md(&[sp("a.", true, false), sp("b", false, true)]), "**a**.*b*");
         let mono = Span { text: "a****b".into(), style: super::super::Style { mono: true, ..Default::default() }, link: None };
         assert_eq!(spans_md(&[mono]), "`a****b`");
+        // A link to a page of the PDF (not written) does not split the run.
+        let mut three = sp("3", true, false);
+        three.link = Some("#page-4".into());
+        assert_eq!(spans_md(&[sp("(", false, false), three, sp("D", true, false), sp(")", false, false)]), "(**3D**)");
     }
 
     #[test]
@@ -851,6 +859,7 @@ mod tests {
         assert_eq!(guard_line("# not a heading"), "\\# not a heading");
         assert_eq!(guard_line("1. not a list"), "1\\. not a list");
         assert_eq!(guard_line("1.5 km"), "1.5 km");
+        assert_eq!(guard_line("1."), "1\\.");
         assert_eq!(guard_line("- not a list"), "\\- not a list");
         assert_eq!(guard_line("-15 °C"), "-15 °C");
         assert_eq!(guard_line("*Fig. 1.* caption"), "*Fig. 1.* caption");
