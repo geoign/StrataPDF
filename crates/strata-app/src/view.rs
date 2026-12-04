@@ -21,6 +21,7 @@ use crate::layout::{Layout, LayoutParams, Spread};
 use crate::reflow_view::{ReflowPane, WebMsg};
 
 mod annot_ui;
+mod scroll_ui;
 mod table_ui;
 mod tr_ui;
 use crate::tiles::TileCache;
@@ -181,6 +182,10 @@ pub struct DocView {
     cur_row: usize,
     wheel_acc: f32,
     viewport: Rect,
+    /// The vertical scrollbar's strip, right of the viewport.
+    bar: Rect,
+    /// While the scrollbar is held: where the pointer holds its handle, from the handle's top.
+    bar_grab: Option<f32>,
     texts: HashMap<u32, Pending<Arc<PageText>>>,
     links: HashMap<u32, Pending<Arc<Vec<LinkInfo>>>>,
     images: HashMap<u32, Pending<Arc<Vec<PageImage>>>>,
@@ -243,6 +248,8 @@ impl DocView {
             cur_row: 0,
             wheel_acc: 0.0,
             viewport: Rect::NOTHING,
+            bar: Rect::NOTHING,
+            bar_grab: None,
             texts: HashMap::new(),
             links: HashMap::new(),
             images: HashMap::new(),
@@ -1415,16 +1422,22 @@ impl DocView {
     }
 
     fn canvas(&mut self, ui: &mut Ui, svc: &mut Services, thumb_wanted: Vec<TileKey>) {
-        let rect = ui.available_rect_before_wrap();
+        let full = ui.available_rect_before_wrap();
+        if self.sizes.is_empty() {
+            let _ = ui.allocate_rect(full, Sense::hover());
+            self.viewport = full;
+            ui.painter().text(full.center(), egui::Align2::CENTER_CENTER, "ページがありません", egui::FontId::proportional(16.0), Color32::GRAY);
+            return;
+        }
+        // The scrollbar always takes its strip: were it shown only when the pages overflow,
+        // fitting to the width would make it come and go as the zoom changes.
+        let rect = Rect::from_min_max(full.min, pos2(full.max.x - scroll_ui::BAR_W, full.max.y));
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let first_frame = !self.viewport.is_positive();
         self.viewport = rect;
+        self.bar = Rect::from_min_max(pos2(rect.max.x, full.min.y), full.max);
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
-        if self.sizes.is_empty() {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "ページがありません", egui::FontId::proportional(16.0), Color32::GRAY);
-            return;
-        }
         self.apply_fit(rect.size());
         self.ensure_layout(rect.width());
         if first_frame || self.pending_goto.is_some() {
@@ -1437,6 +1450,10 @@ impl DocView {
         }
 
         self.handle_input(ui, &resp, svc.focused);
+        let bar = self.scrollbar_input(ui);
+        // Dragging the bar can pass hundreds of pages in a second: ask for the text of
+        // the pages only once it stops, or the document thread would extract them all.
+        let bar_held = bar.is_pointer_button_down_on();
         if self.fit != Fit::Free {
             self.center_current_row();
         }
@@ -1485,7 +1502,9 @@ impl DocView {
             }
             self.draw_overlays(&painter, p);
             // Prefetch the page text so the first drag already selects text.
-            let _ = self.text(p);
+            if !bar_held {
+                let _ = self.text(p);
+            }
         }
         want_target.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -1550,6 +1569,7 @@ impl DocView {
         dedup_keep_order(&mut wanted);
         svc.pool.set_wanted(self.id, wanted);
 
+        self.paint_scrollbar(ui, &bar);
         let cur = self.current_page();
         self.trim_caches(cur);
     }
@@ -1618,10 +1638,13 @@ impl DocView {
     fn handle_input(&mut self, ui: &mut Ui, resp: &egui::Response, focused: bool) {
         let ctx = ui.ctx().clone();
         let vp = self.viewport;
-        let hover = ctx.pointer_hover_pos().filter(|p| vp.contains(*p) && ui.rect_contains_pointer(vp));
+        // The wheel also scrolls over the scrollbar.
+        let wheel_area = vp.union(self.bar);
+        let over = ctx.pointer_hover_pos().filter(|p| wheel_area.contains(*p) && ui.rect_contains_pointer(wheel_area));
+        let hover = over.filter(|p| vp.contains(*p));
 
         // Wheel and pinch.
-        if hover.is_some() || resp.dragged() {
+        if over.is_some() || resp.dragged() {
             let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
             if zoom != 1.0 {
                 self.set_zoom(self.zoom * zoom, hover);
