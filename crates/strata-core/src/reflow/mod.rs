@@ -3467,8 +3467,9 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         doc.fill_anchors((p.page, 0.0));
         doc.nodes.push(Node::PageStart { page: p.page });
         doc.fill_anchors((p.page, 0.0));
-        // This page's display list, for crops; dropped with the page.
-        let page_dl = eng.load_page(p.page as i32).ok().and_then(|pg| pg.to_display_list(true).ok());
+        // This page's display list, for crops: made at the first crop (pages of text
+        // alone need none), dropped with the page.
+        let page_dl: std::cell::OnceCell<Option<mupdf::DisplayList>> = std::cell::OnceCell::new();
         // The turned text inside a region: `Some(runs down)` when it outweighs the
         // upright text, for a landscape figure set sideways on the page.
         let turned_in = |r: &RectF| -> Option<bool> {
@@ -3487,7 +3488,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             (up + dn >= 40 && up + dn > upright * 3).then_some(dn > up)
         };
         let crop = |bbox: RectF, scale: f32, doc: &mut ReflowDoc| -> Option<usize> {
-            let dl = page_dl.as_ref()?;
+            let dl = page_dl.get_or_init(|| eng.load_page(p.page as i32).ok().and_then(|pg| pg.to_display_list(true).ok())).as_ref()?;
             let pad = RectF { x0: bbox.x0 - 2.0, y0: bbox.y0 - 2.0, x1: bbox.x1 + 2.0, y1: bbox.y1 + 2.0 };
             let t_crop = std::time::Instant::now();
             let (w, h, png) = render_region_png(dl, pad, scale).ok()?;
