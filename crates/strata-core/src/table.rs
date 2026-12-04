@@ -8,7 +8,7 @@ use crossbeam_channel::{Receiver, bounded};
 
 use crate::doc::{Document, Engine, open_engine};
 use crate::geom::RectF;
-use crate::rich::{RichBlock, RichPage, reflow_flags};
+use crate::rich::{RichBlock, RichLine, RichPage, reflow_flags};
 
 /// A run of text on one line, separated from its neighbours by a wide gap.
 #[derive(Clone, Debug)]
@@ -84,6 +84,24 @@ fn looks_numeric(s: &str) -> bool {
     !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == 'e' || c == 'E' || c == '×')
 }
 
+/// A cell of data: a number, or a dash or "n.d." standing for one.
+fn data_like(s: &str) -> bool {
+    looks_numeric(s) || matches!(s.trim(), "-" | "–" | "—" | "−" | "n.d." | "n.d" | "nd" | "n/a" | "n.a." | "bdl" | "b.d.l." | "…" | "...")
+}
+
+/// Whether a segment joined to a cell's text makes two numbers side by side in one
+/// cell ("7.9 8.0", "~7 0.5"): a column boundary between them was missed.
+fn numbers_side_by_side(cell: &str, seg: &str) -> bool {
+    let ends_number = cell.trim_end().chars().last().is_some_and(|c| c.is_ascii_digit());
+    let mut it = seg.trim_start().chars();
+    let starts_number = match it.next() {
+        Some(c) if c.is_ascii_digit() => true,
+        Some('-' | '−' | '+' | '~' | '<' | '>' | '(' | '.') => it.next().is_some_and(|c| c.is_ascii_digit()),
+        _ => false,
+    };
+    ends_number && starts_number
+}
+
 /// Column boundaries (x positions between columns).
 fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32> {
     // Vertical ruling lines spanning most of the table.
@@ -101,13 +119,18 @@ fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32>
     // Otherwise: x ranges covered by text in few rows are gutters. Spanning
     // cells (headers) cover gutters in one or two rows only, so a small share
     // of rows is tolerated.
+    // (A row of one segment wider than half the table, a title or a note under
+    // it, says nothing about the gutters: notes of several lines would hide them.)
+    let wide_alone = |r: &&Vec<&Seg>| r.len() == 1 && r[0].rect.width() > region.width() * 0.5;
+    let kept: Vec<&Vec<&Seg>> = rows.iter().filter(|r| !wide_alone(r)).collect();
+    let rows: Vec<&Vec<&Seg>> = if kept.len() >= 2 { kept } else { rows.iter().collect() };
     let x0 = region.x0.floor() as i32;
     let x1 = region.x1.ceil() as i32;
     let w = (x1 - x0).max(1) as usize;
     let mut cover = vec![0usize; w];
-    for r in rows {
+    for r in &rows {
         let mut row_cover = vec![false; w];
-        for s in r {
+        for s in r.iter() {
             let a = ((s.rect.x0 - x0 as f32).floor().max(0.0) as usize).min(w - 1);
             let b = ((s.rect.x1 - x0 as f32).ceil().max(0.0) as usize).min(w);
             for c in &mut row_cover[a..b] {
@@ -143,51 +166,152 @@ fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32>
     cuts
 }
 
+/// The structure of a table built from segments, as numbers (the problems that
+/// [`TableResult::issues`] words for the user): the reflow checks them before it
+/// trusts a grid.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableStats {
+    /// Segments placed in the table.
+    pub segs: usize,
+    /// Segments that run across a column boundary.
+    pub spanning: usize,
+    /// Cells that took two or more segments of one line: a column boundary between
+    /// them was not found.
+    pub crowded: usize,
+    /// Of those, the joins that put two numbers side by side.
+    pub crowded_numbers: usize,
+    /// Lines merged into the row above as the continuation of multi-line cells.
+    pub continuations: usize,
+    /// Rows (1-based) with fewer filled cells than the others (two or more fewer
+    /// than the typical row).
+    pub short_rows: Vec<usize>,
+    /// Columns (0-based) that are numeric but for some cells, with the count of
+    /// those cells.
+    pub non_numeric: Vec<(usize, usize)>,
+    /// Rows after the first whose first cell is empty.
+    pub empty_first: usize,
+    /// Rows with two or more filled cells.
+    pub multi_cell_rows: usize,
+    /// Pairs of adjacent rows, below the first full row, that fill disjoint sets of
+    /// columns: one row of the table split in two (cells set half a line apart, or
+    /// vertically centred against several lines).
+    pub split_rows: usize,
+    /// Lines of one segment that lie clear of the x range of all the other text.
+    pub stray_lines: usize,
+    /// Rows in the table.
+    pub rows: usize,
+}
+
+impl TableStats {
+    /// Whether the grid is too doubtful to show as a table: mostly rows of one cell
+    /// (text set in a box, not a table), numbers that share a cell, many cells that
+    /// took two segments, rows split in two, or a line from beside the table.
+    pub fn doubtful(&self) -> bool {
+        let rows = self.rows.max(1);
+        self.multi_cell_rows * 2 < rows
+            || self.crowded_numbers >= 2
+            || self.crowded * 4 > rows
+            || (self.split_rows >= 2 && self.split_rows * 10 >= rows)
+            || self.stray_lines > 0
+    }
+}
+
 /// Build a table from text segments inside `region`.
-pub fn build_table(mut segs: Vec<Seg>, region: RectF, rulings: &[RectF], source: TableSource) -> TableResult {
+pub fn build_table(segs: Vec<Seg>, region: RectF, rulings: &[RectF], source: TableSource) -> TableResult {
+    build_grid(segs, region, rulings, source).0
+}
+
+/// Whether a line of a table continues the cells of the row above (a multi-line
+/// cell) rather than starting a row with an empty first cell: it fills fewer cells
+/// than a typical row, close below the row, and only cells that the row has text in;
+/// a number (or a dash for one) under a number is a row of its own.
+fn continues_row(prev: &[String], r: &[String], typical: usize, gap: f32, h: f32) -> bool {
+    let filled = r.iter().filter(|c| !c.is_empty()).count();
+    if r.len() < 2 || !r[0].is_empty() || filled >= typical || gap >= h * 0.6 {
+        return false;
+    }
+    r.iter().zip(prev).all(|(t, p)| t.is_empty() || (!p.is_empty() && !(data_like(t) && data_like(p))))
+}
+
+/// [`build_table`] with the numbers behind its issues.
+pub(crate) fn build_grid(mut segs: Vec<Seg>, region: RectF, rulings: &[RectF], source: TableSource) -> (TableResult, TableStats) {
     let mut issues = Vec::new();
+    let mut stats = TableStats::default();
     segs.retain(|s| !s.text.trim().is_empty());
     if segs.is_empty() {
-        return TableResult { rows: Vec::new(), issues: vec!["選択範囲に文字が見つかりませんでした".into()], source };
+        return (TableResult { rows: Vec::new(), issues: vec!["選択範囲に文字が見つかりませんでした".into()], source }, stats);
     }
-    // Rows: cluster by vertical overlap.
+    stats.segs = segs.len();
+    // Rows: segments whose middles lie close to the middle of the row's tallest
+    // segment so far. (Not the overlap with the row's band: the boxes of the lines
+    // of a tightly set table overlap, and a band that grows with each segment takes
+    // in the next row. The tallest, so that a raised footnote mark that starts a
+    // row does not decide it.)
     segs.sort_by(|a, b| ((a.rect.y0 + a.rect.y1) * 0.5).total_cmp(&((b.rect.y0 + b.rect.y1) * 0.5)));
-    let mut rows: Vec<(f32, f32, Vec<&Seg>)> = Vec::new();
+    let mut rows: Vec<(f32, f32, Vec<&Seg>, RectF)> = Vec::new();
     for s in &segs {
         let h = s.rect.height().max(1.0);
+        let cy = (s.rect.y0 + s.rect.y1) * 0.5;
         match rows.last_mut() {
-            Some((y0, y1, v)) if (y1.min(s.rect.y1) - y0.max(s.rect.y0)) > h.min(*y1 - *y0) * 0.4 => {
+            Some((y0, y1, v, tall)) if (cy - (tall.y0 + tall.y1) * 0.5).abs() < h.max(tall.height()) * 0.4 => {
                 *y0 = y0.min(s.rect.y0);
                 *y1 = y1.max(s.rect.y1);
                 v.push(s);
+                if s.rect.height() > tall.height() {
+                    *tall = s.rect;
+                }
             }
-            _ => rows.push((s.rect.y0, s.rect.y1, vec![s])),
+            _ => rows.push((s.rect.y0, s.rect.y1, vec![s], s.rect)),
         }
     }
     let row_segs: Vec<Vec<&Seg>> = rows.iter().map(|r| r.2.clone()).collect();
+    // A line clear of the x range of all the other rows' text is not the table's (a
+    // line of the column beside it, taken into the region).
+    stats.stray_lines = (0..row_segs.len())
+        .filter(|&i| {
+            let [s] = row_segs[i][..] else { return false };
+            let others = row_segs.iter().enumerate().filter(|&(k, _)| k != i).flat_map(|(_, r)| r.iter());
+            let (lo, hi) = others.fold((f32::MAX, f32::MIN), |(lo, hi), o| (lo.min(o.rect.x0), hi.max(o.rect.x1)));
+            lo < hi && (s.rect.x0 > hi || s.rect.x1 < lo)
+        })
+        .count();
     let cuts = column_cuts(&row_segs, region, rulings);
     let ncol = cuts.len() + 1;
     let col_of = |x: f32| cuts.iter().filter(|c| x > **c).count();
 
-    let mut spanning = 0;
     let mut table: Vec<(f32, f32, Vec<String>)> = Vec::new();
-    for (y0, y1, v) in &rows {
+    for (y0, y1, v, _) in &rows {
         let mut cells = vec![String::new(); ncol];
         let mut v = v.clone();
         v.sort_by(|a, b| a.rect.x0.total_cmp(&b.rect.x0));
-        for s in v {
+        for s in &v {
             let (a, b) = (col_of(s.rect.x0 + 0.5), col_of(s.rect.x1 - 0.5));
             if a != b {
-                spanning += 1;
+                stats.spanning += 1;
             }
+            // A segment that starts in a column holding a word already but lies
+            // mostly in the next one belongs to that one (a heading wider than its
+            // column), unless another segment of the line starts there. (After a
+            // note's mark, the note stays where it starts.)
+            let mid = col_of((s.rect.x0 + s.rect.x1) * 0.5);
+            let a = if mid != a && b <= a + 2 && cells[a.min(ncol - 1)].chars().count() >= 2 && !v.iter().any(|o| col_of(o.rect.x0 + 0.5) == mid) {
+                mid
+            } else {
+                a
+            };
             let c = &mut cells[a.min(ncol - 1)];
+            if !c.is_empty() {
+                stats.crowded += 1;
+                if numbers_side_by_side(c, &s.text) {
+                    stats.crowded_numbers += 1;
+                }
+            }
             *c = join_text(c, s.text.trim());
         }
         table.push((*y0, *y1, cells));
     }
 
-    // Continuation lines of multi-line cells: first column empty, few cells,
-    // and close to the row above.
+    // Continuation lines of multi-line cells.
     let filled = |r: &Vec<String>| r.iter().filter(|c| !c.is_empty()).count();
     let typical = {
         let mut counts: Vec<usize> = table.iter().map(|r| filled(&r.2)).collect();
@@ -195,56 +319,68 @@ pub fn build_table(mut segs: Vec<Seg>, region: RectF, rulings: &[RectF], source:
         counts.get(counts.len() / 2).copied().unwrap_or(0)
     };
     let mut merged: Vec<(f32, f32, Vec<String>)> = Vec::new();
-    let mut continuations = 0;
     for r in table {
-        if let Some(prev) = merged.last_mut() {
-            let gap = r.0 - prev.1;
-            let h = (r.1 - r.0).max(1.0);
-            if ncol > 1 && r.2[0].is_empty() && filled(&r.2) < typical && gap < h * 0.6 {
-                for (c, t) in prev.2.iter_mut().zip(&r.2) {
-                    if !t.is_empty() {
-                        *c = join_text(c, t);
-                    }
+        if let Some(prev) = merged.last_mut()
+            && continues_row(&prev.2, &r.2, typical, r.0 - prev.1, (r.1 - r.0).max(1.0))
+        {
+            for (c, t) in prev.2.iter_mut().zip(&r.2) {
+                if !t.is_empty() {
+                    *c = join_text(c, t);
                 }
-                prev.1 = r.1;
-                continuations += 1;
-                continue;
             }
+            prev.1 = r.1;
+            stats.continuations += 1;
+            continue;
         }
         merged.push(r);
     }
     let rows: Vec<Vec<String>> = merged.into_iter().map(|r| r.2).collect();
 
     // Structural checks.
-    if rows.len() < 2 || ncol < 2 {
-        issues.push(format!("{} 行 × {} 列しか検出できませんでした。範囲や列の区切りを確認してください", rows.len(), ncol));
-    }
     let typical = {
         let mut counts: Vec<usize> = rows.iter().map(filled).collect();
         counts.sort_unstable();
         counts.get(counts.len() / 2).copied().unwrap_or(0)
     };
-    let odd: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| filled(r) + 1 < typical).map(|(i, _)| i + 1).collect();
-    if !odd.is_empty() && rows.len() > 2 {
-        let list: Vec<String> = odd.iter().take(8).map(|i| i.to_string()).collect();
-        issues.push(format!("セルの数が他の行より少ない行があります（{} 行目）。結合セルや読み取り漏れの可能性があります", list.join(", ")));
-    }
-    if spanning > 0 {
-        issues.push(format!("{spanning} か所の文字列が複数の列にまたがっています。列の区切りが合っていない可能性があります"));
+    stats.rows = rows.len();
+    stats.short_rows = rows.iter().enumerate().filter(|(_, r)| filled(r) + 1 < typical).map(|(i, _)| i + 1).collect();
+    stats.empty_first = rows.iter().skip(1).filter(|r| r.first().is_some_and(String::is_empty)).count();
+    stats.multi_cell_rows = rows.iter().filter(|r| filled(r) >= 2).count();
+    if let Some(first_full) = rows.iter().position(|r| filled(r) >= typical.max(2)) {
+        stats.split_rows = rows[first_full..]
+            .windows(2)
+            .filter(|w| {
+                let disjoint = w[0].iter().zip(&w[1]).all(|(a, b)| a.is_empty() || b.is_empty());
+                disjoint && filled(&w[0]) > 0 && filled(&w[1]) > 0
+            })
+            .count();
     }
     for c in 0..ncol {
         let vals: Vec<&str> = rows.iter().skip(1).filter_map(|r| r.get(c)).map(String::as_str).filter(|v| !v.is_empty()).collect();
         if vals.len() >= 4 {
             let num = vals.iter().filter(|v| looks_numeric(v)).count();
             if num * 10 >= vals.len() * 7 && num < vals.len() {
-                issues.push(format!("{} 列目は数値の列ですが、数値でないセルが {} 個あります", c + 1, vals.len() - num));
+                stats.non_numeric.push((c, vals.len() - num));
             }
         }
     }
-    if continuations > 0 && issues.is_empty() && source == TableSource::Ocr {
-        issues.push(format!("複数行のセルを {continuations} か所で結合しました。OCR 由来なので結合結果を確認してください"));
+    if rows.len() < 2 || ncol < 2 {
+        issues.push(format!("{} 行 × {} 列しか検出できませんでした。範囲や列の区切りを確認してください", rows.len(), ncol));
     }
-    TableResult { rows, issues, source }
+    if !stats.short_rows.is_empty() && rows.len() > 2 {
+        let list: Vec<String> = stats.short_rows.iter().take(8).map(|i| i.to_string()).collect();
+        issues.push(format!("セルの数が他の行より少ない行があります（{} 行目）。結合セルや読み取り漏れの可能性があります", list.join(", ")));
+    }
+    if stats.spanning > 0 {
+        issues.push(format!("{} か所の文字列が複数の列にまたがっています。列の区切りが合っていない可能性があります", stats.spanning));
+    }
+    for &(c, n) in &stats.non_numeric {
+        issues.push(format!("{} 列目は数値の列ですが、数値でないセルが {n} 個あります", c + 1));
+    }
+    if stats.continuations > 0 && issues.is_empty() && source == TableSource::Ocr {
+        issues.push(format!("複数行のセルを {} か所で結合しました。OCR 由来なので結合結果を確認してください", stats.continuations));
+    }
+    (TableResult { rows, issues, source }, stats)
 }
 
 /// Split structured-text lines inside the region into segments at wide gaps.
@@ -253,54 +389,60 @@ fn segments_from_rich(p: &RichPage, region: RectF) -> Vec<Seg> {
     for b in &p.blocks {
         let RichBlock::Text { lines, .. } = b else { continue };
         for l in lines {
-            let mut sizes: Vec<f32> = l.chars.iter().map(|c| c.size).collect();
-            sizes.sort_by(f32::total_cmp);
-            let med = sizes.get(sizes.len() / 2).copied().unwrap_or(8.0);
-            let line_cy = (l.bbox.y0 + l.bbox.y1) * 0.5;
-            let mut cur: Option<(RectF, String, f32)> = None;
-            let mut space = false;
-            let mut in_sup = false;
-            for c in &l.chars {
-                let (cx, cy) = c.bbox.center();
-                if !region.contains(cx, cy) {
-                    continue;
-                }
-                // Spaces fill the gaps between columns: they only mark a word break.
-                if c.c.is_whitespace() {
-                    space = true;
-                    continue;
-                }
-                let sup = c.size < med * 0.8 && cy < line_cy - med * 0.1;
-                let mut piece = String::new();
-                if sup && !in_sup {
-                    piece.push('^');
-                }
-                in_sup = sup;
-                piece.push(c.c);
-                match &mut cur {
-                    Some((r, t, last_x1)) if c.bbox.x0 - *last_x1 < med.max(4.0) * 0.6 => {
-                        *r = r.union(&c.bbox);
-                        if space {
-                            t.push(' ');
-                        }
-                        t.push_str(&piece);
-                        *last_x1 = c.bbox.x1;
-                    }
-                    _ => {
-                        if let Some((r, t, _)) = cur.take() {
-                            out.push(Seg { rect: r, text: t });
-                        }
-                        cur = Some((c.bbox, piece, c.bbox.x1));
-                    }
-                }
-                space = false;
-            }
-            if let Some((r, t, _)) = cur {
-                out.push(Seg { rect: r, text: t });
-            }
+            line_segments(l, region, true, &mut out);
         }
     }
     out
+}
+
+/// The segments of one line inside the region (see [`segments_from_rich`]); with
+/// `sup_marks`, a "^" before each run of superscript.
+fn line_segments(l: &RichLine, region: RectF, sup_marks: bool, out: &mut Vec<Seg>) {
+    let mut sizes: Vec<f32> = l.chars.iter().map(|c| c.size).collect();
+    sizes.sort_by(f32::total_cmp);
+    let med = sizes.get(sizes.len() / 2).copied().unwrap_or(8.0);
+    let line_cy = (l.bbox.y0 + l.bbox.y1) * 0.5;
+    let mut cur: Option<(RectF, String, f32)> = None;
+    let mut space = false;
+    let mut in_sup = false;
+    for c in &l.chars {
+        let (cx, cy) = c.bbox.center();
+        if !region.contains(cx, cy) {
+            continue;
+        }
+        // Spaces fill the gaps between columns: they only mark a word break.
+        if c.c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        let sup = c.size < med * 0.8 && cy < line_cy - med * 0.1;
+        let mut piece = String::new();
+        if sup && !in_sup && sup_marks {
+            piece.push('^');
+        }
+        in_sup = sup;
+        piece.push(c.c);
+        match &mut cur {
+            Some((r, t, last_x1)) if c.bbox.x0 - *last_x1 < med.max(4.0) * 0.6 => {
+                *r = r.union(&c.bbox);
+                if space {
+                    t.push(' ');
+                }
+                t.push_str(&piece);
+                *last_x1 = c.bbox.x1;
+            }
+            _ => {
+                if let Some((r, t, _)) = cur.take() {
+                    out.push(Seg { rect: r, text: t });
+                }
+                cur = Some((c.bbox, piece, c.bbox.x1));
+            }
+        }
+        space = false;
+    }
+    if let Some((r, t, _)) = cur {
+        out.push(Seg { rect: r, text: t });
+    }
 }
 
 fn rulings(p: &RichPage, region: RectF) -> Vec<RectF> {
@@ -312,6 +454,22 @@ fn rulings(p: &RichPage, region: RectF) -> Vec<RectF> {
         })
         .filter(|r| r.x1 > region.x0 && r.x0 < region.x1 && r.y1 > region.y0 && r.y0 < region.y1)
         .collect()
+}
+
+/// The rows of a table in the reflow (tab-separated cells, empty cells kept), from the
+/// segments of the table's own `lines` (text around the table that its region happens
+/// to cover stays out); None when no grid of two columns and two rows comes out.
+pub(crate) fn grid_rows(p: &RichPage, lines: &[&RichLine], region: RectF) -> Option<Vec<String>> {
+    let mut segs = Vec::new();
+    for l in lines {
+        line_segments(l, region, false, &mut segs);
+    }
+    let r = rulings(p, region);
+    let (t, stats) = build_grid(segs, region, &r, TableSource::TextLayer);
+    if t.rows.len() < 2 || t.cols() < 2 || stats.doubtful() {
+        return None;
+    }
+    Some(t.rows.iter().map(|row| row.iter().map(|c| c.trim().replace('\u{25E6}', "\u{B0}")).collect::<Vec<_>>().join("\t")).collect())
 }
 
 fn extract(eng: &Engine, page: u32, region: RectF, ocr: Option<&dyn crate::ocr::OcrEngine>, store: &crate::ocr::OcrStore) -> Result<TableResult, String> {
@@ -418,6 +576,205 @@ mod tests {
         assert_eq!(t.cols(), 3);
         assert_eq!(t.rows[2], vec!["S1", "12.5", "flow bands near top"]);
         assert!(!t.issues.is_empty(), "the spanning title row should be reported");
+    }
+
+    fn seg_h(x0: f32, y0: f32, x1: f32, h: f32, text: &str) -> Seg {
+        Seg { rect: RectF { x0, y0, x1, y1: y0 + h }, text: text.into() }
+    }
+
+    #[test]
+    fn tight_rows_stay_apart() {
+        // Lines 10 apart with boxes 13 high; a subscript in "H2O" makes its box
+        // reach lower still.
+        let segs = vec![
+            seg_h(10.0, 10.0, 60.0, 13.0, "Gas"),
+            seg_h(110.0, 10.0, 150.0, 13.0, "Mass"),
+            seg_h(10.0, 20.0, 50.0, 16.0, "H2O"),
+            seg_h(110.0, 20.0, 125.0, 13.0, "18"),
+            seg_h(10.0, 30.0, 50.0, 13.0, "CO2"),
+            seg_h(110.0, 30.0, 125.0, 13.0, "44"),
+            seg_h(10.0, 40.0, 50.0, 13.0, "N2"),
+            seg_h(110.0, 40.0, 125.0, 13.0, "28"),
+        ];
+        let t = build_table(segs, region(), &[], TableSource::TextLayer);
+        assert_eq!(t.rows, vec![vec!["Gas", "Mass"], vec!["H2O", "18"], vec!["CO2", "44"], vec!["N2", "28"]]);
+    }
+
+    #[test]
+    fn rows_with_empty_first_cell_that_do_not_continue() {
+        let segs = vec![
+            seg(10.0, 10.0, 60.0, "Site"),
+            seg(110.0, 10.0, 150.0, "Depth"),
+            seg(210.0, 10.0, 260.0, "Note"),
+            seg(10.0, 30.0, 50.0, "A"),
+            seg(110.0, 30.0, 125.0, "12.5"),
+            seg(210.0, 30.0, 260.0, "cored"),
+            // A second depth for site A: a number under a number.
+            seg(110.0, 42.0, 125.0, "14.0"),
+            // A note where the row above has none.
+            seg(10.0, 60.0, 50.0, "B"),
+            seg(110.0, 60.0, 125.0, "8.1"),
+            seg(210.0, 72.0, 260.0, "lost"),
+            // The rest of a wrapped note.
+            seg(10.0, 90.0, 50.0, "C"),
+            seg(110.0, 90.0, 125.0, "3.3"),
+            seg(210.0, 90.0, 280.0, "flow bands"),
+            seg(210.0, 102.0, 270.0, "near top"),
+        ];
+        let (t, stats) = build_grid(segs, region(), &[], TableSource::TextLayer);
+        assert_eq!(
+            t.rows,
+            vec![
+                vec!["Site", "Depth", "Note"],
+                vec!["A", "12.5", "cored"],
+                vec!["", "14.0", ""],
+                vec!["B", "8.1", ""],
+                vec!["", "", "lost"],
+                vec!["C", "3.3", "flow bands near top"],
+            ]
+        );
+        assert_eq!(stats.continuations, 1);
+        assert_eq!(stats.empty_first, 2);
+        assert_eq!(stats.short_rows, vec![3, 5]);
+    }
+
+    #[test]
+    fn a_row_of_dashes_is_no_continuation() {
+        let segs = vec![
+            seg(10.0, 10.0, 60.0, "Unit"),
+            seg(110.0, 10.0, 150.0, "Site"),
+            seg(160.0, 10.0, 190.0, "A"),
+            seg(210.0, 10.0, 260.0, "Note"),
+            seg(10.0, 30.0, 50.0, "U1"),
+            seg(110.0, 30.0, 150.0, "V3"),
+            seg(160.0, 30.0, 170.0, "1"),
+            seg(210.0, 30.0, 280.0, "breccia"),
+            // Close below, first two cells empty: a row of its own all the same.
+            seg(160.0, 42.0, 170.0, "–"),
+            seg(210.0, 42.0, 280.0, "fine deposit"),
+        ];
+        let t = build_table(segs, region(), &[], TableSource::TextLayer);
+        assert_eq!(t.rows.len(), 3, "{:?}", t.rows);
+        assert_eq!(t.rows[2], vec!["", "", "–", "fine deposit"]);
+    }
+
+    #[test]
+    fn raised_mark_at_the_start_of_a_row() {
+        // "SiO2" with a footnote mark set as a line of its own, raised: the mark comes
+        // first in the order of heights, the row is still that of the label.
+        let segs = vec![
+            seg_h(10.0, 10.0, 60.0, 12.0, "Oxide"),
+            seg_h(110.0, 10.0, 150.0, 12.0, "S1"),
+            seg_h(10.0, 30.0, 40.0, 13.5, "SiO2"),
+            seg_h(41.0, 27.5, 45.0, 8.0, "a"),
+            seg_h(110.0, 30.0, 140.0, 12.0, "44.65"),
+            seg_h(10.0, 50.0, 40.0, 13.5, "TiO2"),
+            seg_h(110.0, 50.0, 140.0, 12.0, "4.64"),
+        ];
+        let t = build_table(segs, region(), &[], TableSource::TextLayer);
+        assert_eq!(t.rows, vec![vec!["Oxide", "S1"], vec!["SiO2 a", "44.65"], vec!["TiO2", "4.64"]]);
+    }
+
+    #[test]
+    fn doubtful_grids() {
+        let clean = vec![
+            seg(10.0, 10.0, 60.0, "Name"),
+            seg(110.0, 10.0, 150.0, "Age"),
+            seg(10.0, 30.0, 50.0, "Alice"),
+            seg(110.0, 30.0, 125.0, "30"),
+            seg(10.0, 50.0, 45.0, "Bob"),
+            seg(110.0, 50.0, 125.0, "41"),
+        ];
+        assert!(!build_grid(clean, region(), &[], TableSource::TextLayer).1.doubtful());
+        // A box of text: one cell in most rows.
+        let boxed = vec![
+            seg(10.0, 10.0, 60.0, "Article"),
+            seg(110.0, 10.0, 150.0, "Info"),
+            seg(10.0, 30.0, 90.0, "Received 1 May"),
+            seg(10.0, 50.0, 90.0, "Accepted 2 June"),
+            seg(10.0, 70.0, 90.0, "Keywords:"),
+        ];
+        assert!(build_grid(boxed, region(), &[], TableSource::TextLayer).1.doubtful());
+        // Two columns of numbers taken for one: numbers side by side in a cell.
+        let mut merged = vec![seg(10.0, 10.0, 40.0, "Run"), seg(110.0, 10.0, 160.0, "a b")];
+        for (k, y) in [30.0, 50.0, 70.0].into_iter().enumerate() {
+            merged.push(seg(10.0, y, 40.0, &format!("R{k}")));
+            merged.push(seg(110.0, y, 125.0, "7.9"));
+            merged.push(seg(126.0, y, 141.0, "8.0"));
+        }
+        let (_, stats) = build_grid(merged, region(), &[], TableSource::TextLayer);
+        assert!(stats.crowded_numbers >= 2 && stats.doubtful(), "{stats:?}");
+        // Rows split in two: the values of each sample half a line above its label.
+        let mut split = vec![seg(10.0, 10.0, 60.0, "Sample"), seg(110.0, 10.0, 150.0, "Porosity"), seg(210.0, 10.0, 260.0, "H2O")];
+        for k in 0..4 {
+            let y = 30.0 + 30.0 * k as f32;
+            split.push(seg(210.0, y, 240.0, "0.10"));
+            split.push(seg(10.0, y + 12.0, 50.0, &format!("S{k}")));
+            split.push(seg(110.0, y + 12.0, 130.0, "72"));
+        }
+        let (_, stats) = build_grid(split, region(), &[], TableSource::TextLayer);
+        assert!(stats.split_rows >= 2 && stats.doubtful(), "{stats:?}");
+    }
+
+    #[test]
+    fn crowded_cells_are_counted() {
+        // Three columns, but the middle one is set so close to the first in the
+        // second row that no gutter separates them: two segments land in one cell.
+        let segs = vec![
+            seg(10.0, 10.0, 60.0, "Name"),
+            seg(210.0, 10.0, 260.0, "City"),
+            seg(10.0, 30.0, 50.0, "Alice"),
+            seg(55.0, 30.0, 70.0, "30"),
+            seg(210.0, 30.0, 250.0, "Tokyo"),
+        ];
+        let (_, stats) = build_grid(segs, region(), &[], TableSource::TextLayer);
+        assert_eq!(stats.crowded, 1);
+        assert_eq!(stats.segs, 5);
+    }
+
+    #[test]
+    fn a_line_from_the_next_column() {
+        let mut segs = vec![seg(10.0, 10.0, 50.0, "Site"), seg(110.0, 10.0, 150.0, "Depth")];
+        for (k, y) in [30.0, 50.0].into_iter().enumerate() {
+            segs.push(seg(10.0, y, 40.0, &format!("S{k}")));
+            segs.push(seg(110.0, y, 130.0, "12"));
+        }
+        let (_, stats) = build_grid(segs.clone(), region(), &[], TableSource::TextLayer);
+        assert_eq!(stats.stray_lines, 0);
+        assert!(!stats.doubtful());
+        // The end of a sentence of the running text beside the table, level with
+        // its first row.
+        segs.push(seg(190.0, 0.0, 280.0, "as shown before):"));
+        let (_, stats) = build_grid(segs, region(), &[], TableSource::TextLayer);
+        assert_eq!(stats.stray_lines, 1);
+        assert!(stats.doubtful());
+    }
+
+    #[test]
+    fn a_heading_wider_than_its_column_after_a_filled_cell() {
+        // "Sample Type" is centred over a narrow column and reaches into the gutter
+        // before it: it is the second column's heading, not more of the first's.
+        let mut segs = vec![seg(10.0, 10.0, 60.0, "Gear"), seg(88.0, 10.0, 140.0, "Sample Type"), seg(160.0, 10.0, 190.0, "Depth")];
+        for (k, y) in [30.0, 50.0, 70.0].into_iter().enumerate() {
+            segs.push(seg(10.0, y, 80.0, &format!("Dredge {k}")));
+            segs.push(seg(110.0, y, 130.0, "Rock"));
+            segs.push(seg(160.0, y, 180.0, "1310"));
+        }
+        let (t, stats) = build_grid(segs.clone(), region(), &[], TableSource::TextLayer);
+        assert_eq!(t.rows[0], vec!["Gear", "Sample Type", "Depth"]);
+        assert_eq!((stats.spanning, stats.crowded), (1, 0));
+        // Not when the next column has a segment of its own in the line: the wide
+        // one stays where it starts.
+        // A note under the table stays with its mark.
+        let mut noted = segs.clone();
+        noted.push(seg(10.0, 90.0, 14.0, "a"));
+        noted.push(seg(16.0, 90.0, 200.0, "Mean of three runs per site"));
+        let (t, _) = build_grid(noted, region(), &[], TableSource::TextLayer);
+        assert_eq!(t.rows[4], vec!["a Mean of three runs per site", "", ""]);
+        segs[1] = seg(88.0, 10.0, 118.0, "Sample");
+        segs.insert(2, seg(120.0, 10.0, 140.0, "Type"));
+        let (t, _) = build_grid(segs, region(), &[], TableSource::TextLayer);
+        assert_eq!(t.rows[0], vec!["Gear Sample", "Type", "Depth"]);
     }
 
     #[test]

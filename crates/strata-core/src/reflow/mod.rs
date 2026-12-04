@@ -1960,6 +1960,17 @@ fn caption_kind(t: &str) -> Option<bool> {
     }
 }
 
+/// Whether the text right after a table caption is more of the caption (not the
+/// table's): the sentence after a bare "Table 1" label; a paragraph set smaller than
+/// the body between such a label and the table; the rest of a caption broken off
+/// mid-sentence.
+fn rest_of_caption(caption: &str, next: &str, next_lines: usize, smaller_than_body: bool, table_follows: bool) -> bool {
+    let bare = caption.split_whitespace().count() <= 3;
+    (bare && next_lines <= 3 && (next.split_whitespace().count() >= 3 || next.trim_end().ends_with('.')))
+        || (bare && smaller_than_body && table_follows && prose_like(next))
+        || (smaller_than_body && !caption.trim_end().ends_with(['.', ':', '。']) && next.trim_start().starts_with(char::is_lowercase) && prose_like(next))
+}
+
 fn numbered_heading_depth(t: &str) -> Option<u8> {
     let t = t.trim_start();
     let mut depth = 0u8;
@@ -3897,7 +3908,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     row_lines.extend(t.lines.iter());
                     j += 1;
                 }
-                let rows = table_rows(&row_lines);
+                let rows = crate::table::grid_rows(&p.rich, &row_lines, region).unwrap_or_else(|| table_rows(&row_lines));
                 if let Some(img) = crop(region, opts.image_scale, &mut doc) {
                     doc.nodes.push(Node::Table { image: img, caption: Vec::new(), rows });
                     i = j;
@@ -3923,9 +3934,13 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                         if j == i + 1
                             && t.kind == UnitKind::Text
                             && t.class != Some(strata_ocr::layout::TABLE)
-                            && t.lines.len() <= 3
-                            && text.split_whitespace().count() <= 3
-                            && (t.text().split_whitespace().count() >= 3 || t.text().trim_end().ends_with('.'))
+                            && rest_of_caption(
+                                &text,
+                                &t.text(),
+                                t.lines.len(),
+                                t.size() < body * 0.97,
+                                ordered[j + 1..].iter().take(2).any(|n| n.kind == UnitKind::Figure || n.class == Some(strata_ocr::layout::TABLE)),
+                            )
                         {
                             caption.push(Span { text: " ".into(), style: Style::default(), link: None });
                             caption.extend(spans_of(t, &p.rich.fonts, &p.links, vertical, p.scan, &lex));
@@ -3967,14 +3982,17 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                                 w.sort_by(f32::total_cmp);
                                 w[w.len() / 2] > widest * 1.5
                             });
-                        if running || caption_kind(&tt).is_some() || (numbered_heading_depth(&tt).is_some() && s >= body * 0.97) {
+                        // (A heading, per the layout model, below the table's text
+                        // starts the running text again.)
+                        let heading = region.is_some() && matches!(t.class, Some(SECTION_HEADER | TITLE));
+                        if running || heading || caption_kind(&tt).is_some() || (numbered_heading_depth(&tt).is_some() && s >= body * 0.97) {
                             break;
                         }
                         region = Some(region.map_or(t.bbox, |r| r.union(&t.bbox)));
                         row_lines.extend(t.lines.iter());
                         j += 1;
                     }
-                    let rows = table_rows(&row_lines);
+                    let rows = region.and_then(|r| crate::table::grid_rows(&p.rich, &row_lines, r)).unwrap_or_else(|| table_rows(&row_lines));
                     match region.and_then(|r| crop(r, opts.image_scale, &mut doc)) {
                         Some(img) => {
                             doc.nodes.push(Node::Table { image: img, caption, rows });
@@ -5061,6 +5079,22 @@ mod tests {
         assert_eq!(caption_kind("図一四 大島"), Some(false));
         assert_eq!(caption_kind("第3表 化学組成"), Some(true));
         assert_eq!(caption_kind("Fig. 8. 求められたバックスリップ量"), Some(false));
+    }
+
+    #[test]
+    fn the_rest_of_a_table_caption() {
+        let long = "Masses of the samples taken in this study from the three sites of the survey, with the volume of each sample and the method used to weigh it.";
+        // The sentence after a bare label.
+        assert!(rest_of_caption("Table 1", "Masses of the samples.", 1, false, true));
+        // A longer paragraph after a bare label: only when set small, with the table below.
+        assert!(rest_of_caption("Table 1", long, 6, true, true));
+        assert!(!rest_of_caption("Table 1", long, 6, false, true));
+        assert!(!rest_of_caption("Table 1", long, 6, true, false));
+        // A caption broken off mid-sentence, the rest set as a unit of its own.
+        assert!(rest_of_caption("Table 2. Masses of the samples taken at the", "three sites of the survey and the volume of each of them.", 2, true, false));
+        assert!(!rest_of_caption("Table 2. Masses of the samples.", "three sites of the survey and the volume of each of them.", 2, true, false));
+        // Not the table's first row, even after a caption without a full stop.
+        assert!(!rest_of_caption("Table 3 Major elements", "sample wt% SiO2 TiO2", 1, true, true));
     }
 
     #[test]
