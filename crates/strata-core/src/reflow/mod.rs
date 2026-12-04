@@ -2537,10 +2537,18 @@ fn glyph_baselines(chars: &[crate::rich::RichChar], dir: [f32; 2], med: f32) -> 
 /// Raised (superscript) or lowered (subscript): how far the origin of a glyph set
 /// smaller than its line lies off the baseline `base` along `n`
 /// ([`glyph_baselines`]), in the line's type size `med`. A glyph on the baseline
-/// is neither, however small (small capitals, a smaller font in the line).
+/// is neither (small capitals, a smaller font in the line), unless it is a letter
+/// or digit at little more than half the size: that reads as a subscript ("H2O"
+/// set with a half-size "2" on the baseline). Dashes, bullets and private-use
+/// glyphs are neither: a font set smaller and centred on the line for them is
+/// not a script (an em dash from a CJK font, "•" between author names).
 fn raised_or_lowered(c: &crate::rich::RichChar, n: [f32; 2], base: f32, med: f32) -> (bool, bool) {
+    if matches!(c.c, '—' | '―' | '•' | '‣' | '⁃' | '◦' | '●' | '○' | '■' | '□' | '▪' | '▫' | '◆' | '◇' | '・' | '\u{E000}'..='\u{F8FF}') {
+        return (false, false);
+    }
     let off = c.origin[0] * n[0] + c.origin[1] * n[1] - base;
-    (off < -med * SUP_RISE, off > med * SUB_DROP)
+    let tiny = c.size <= med * SUB_SIZE && c.c.is_alphanumeric() && !is_cjk(c.c);
+    (off < -med * SUP_RISE, off > med * SUB_DROP || (tiny && off >= -med * SUB_DROP))
 }
 
 /// Least rise of a superscript and drop of a subscript, in the line's type size.
@@ -2548,6 +2556,10 @@ fn raised_or_lowered(c: &crate::rich::RichChar, n: [f32; 2], base: f32, med: f32
 /// subscripts 0.08 to 0.75 below and superscripts 0.23 to 1.0 above.)
 const SUP_RISE: f32 = 0.12;
 const SUB_DROP: f32 = 0.05;
+/// Largest size, in the line's, of a letter or digit on the baseline that is a
+/// subscript. (Measured: such subscripts at 0.5 and 0.6; paragraph numbers
+/// "[1]" at 0.63 and small capitals at 0.7 or more, which are not.)
+const SUB_SIZE: f32 = 0.61;
 
 fn spans_of(u: &Unit, fonts: &[FontInfo], links: &[(RectF, String)], vertical: bool, scan: bool, lex: &hyphen::Lexicon) -> Vec<Span> {
     let mut spans: Vec<Span> = Vec::new();
@@ -4746,6 +4758,15 @@ mod tests {
         // Small capitals sit on the baseline: neither (a surname set as "O" + "KU").
         let v = [on_line('O', 0.0, 10.0, 0.0), on_line('K', 6.0, 7.0, 0.0), on_line('U', 10.0, 7.0, 0.0)];
         assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "OKU");
+        // A digit at half size on the baseline reads as a subscript; a paragraph
+        // number at 0.63 of the size does not.
+        let v = [on_line('H', 0.0, 10.0, 0.0), on_line('2', 7.0, 5.0, 0.0), on_line('O', 10.0, 10.0, 0.0)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "H_2O");
+        let v = [on_line('[', 0.0, 10.0, 0.0), on_line('1', 3.0, 6.3, 0.0), on_line(']', 6.0, 10.0, 0.0), on_line('A', 10.0, 10.0, 0.0)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "[1]A");
+        // An em dash or a bullet from a font set smaller and centred on the line.
+        let v = [on_line('a', 0.0, 10.0, 0.0), on_line('—', 5.0, 7.0, -1.9), on_line('•', 12.0, 6.0, -1.3), on_line('\u{F06C}', 16.0, 6.0, -1.9), on_line('b', 20.0, 10.0, 0.0)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "a—•\u{F06C}b");
         // A mass number before its element: measured from the letter after it.
         let v = [on_line('2', 0.0, 7.0, -3.5), on_line('3', 3.0, 7.0, -3.5), on_line('U', 6.0, 10.0, 0.0)];
         assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "^2^3U");
