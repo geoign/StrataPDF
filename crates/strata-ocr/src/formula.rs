@@ -218,7 +218,7 @@ pub fn split_equation_number(latex: &str) -> (String, Option<String>) {
             // "\eqno", which the MathML conversion does not know).
             loop {
                 let before = body.len();
-                for sp in ["\\qquad", "\\quad", "\\space", "\\,", "\\;", "\\:", "~", "\\ ", "\\hfill{}", "\\hfill", "\\eqno", "\\leqno"] {
+                for sp in ["\\qquad", "\\quad", "\\space", "\\,", "\\;", "\\:", "~", "\\ ", "\\hfill{}", "{\\hfill}", "\\hfill", "\\eqno", "\\leqno"] {
                     if let Some(b) = body.strip_suffix(sp) {
                         body = b.trim_end().to_string();
                     }
@@ -245,9 +245,15 @@ pub fn split_equation_number(latex: &str) -> (String, Option<String>) {
 /// macro definitions ("\newcommand{\de}{\delta}…"; an image never shows one), or
 /// commands applied to nothing ("\dot{~}\dot{~}\dot{~}", "\mathrm{~}\mathrm{~}…": the
 /// leftovers of a loop). Loops the decoder ends by itself are caught here; see also
-/// `Pix2TextMfr::looping`.
+/// `Pix2TextMfr::looping`. Also LaTeX no renderer takes: braces that do not pair up
+/// ("…}},~(1)}}", a row "{\}"), and the text accents that LaTeX refuses in math
+/// ("\d{Defined\;as…}": prose the model took for a formula).
 pub fn garbled(latex: &str) -> bool {
     const DEFINITIONS: [&str; 5] = ["newcommand", "renewcommand", "providecommand", "def", "let"];
+    const TEXT_ACCENTS: [&str; 9] = ["b", "c", "d", "H", "k", "r", "t", "u", "v"];
+    if unbalanced(latex) {
+        return true;
+    }
     let mut empty = 0;
     let mut rest = latex;
     while let Some(i) = rest.find('\\') {
@@ -259,7 +265,7 @@ pub fn garbled(latex: &str) -> bool {
             continue;
         }
         let name = &rest[..name_len];
-        if DEFINITIONS.contains(&name) {
+        if DEFINITIONS.contains(&name) || TEXT_ACCENTS.contains(&name) {
             return true;
         }
         rest = &rest[name_len..];
@@ -271,6 +277,24 @@ pub fn garbled(latex: &str) -> bool {
         }
     }
     empty >= 3
+}
+
+/// Braces (not "\{" or "\}") that close a group never opened or leave one open.
+fn unbalanced(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '{' => depth += 1,
+            '}' if depth == 0 => return true,
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth != 0
 }
 
 /// The text of a brace group up to its closing brace (`s` starts after the opening one).
@@ -325,6 +349,8 @@ mod tests {
         assert_eq!((b.as_str(), n.as_deref()), ("y=x.", Some("17")));
         let (b, n) = split_equation_number("y=x,\\hfill\\quad(A2)");
         assert_eq!((b.as_str(), n.as_deref()), ("y=x,", Some("A2")));
+        let (b, n) = split_equation_number("y=x\\hfill{\\hfill}\\hfill{\\hfill}\\hfill(6)");
+        assert_eq!((b.as_str(), n.as_deref()), ("y=x", Some("6")));
     }
 
     #[test]
@@ -368,6 +394,12 @@ mod tests {
         assert!(garbled("\\dot{x}_{\\mathrm{~\\dot{~}\\dot{~}\\dot{~}2}}"));
         assert!(garbled("x+y~}\\mathrm{~}\\mathrm{~}\\mathrm{ ~ }"));
         assert!(garbled("\\underline{{~}}\\underline{{\\,}}\\mathrm{\\quad}"));
+        // Braces that do not pair up, and text accents in math.
+        assert!(garbled("\\begin{array}{l}{{\\frac{a}{b}},~(1)}}\\\\{{c=d}}\\end{array}"));
+        assert!(garbled("\\begin{array}{c}{a=b}\\\\{\\}\\\\{c=d}\\end{array}"));
+        assert!(garbled("{\\frac{a}{b}"));
+        assert!(garbled("\\begin{array}{l}{\\d{Some\\;words\\;here}}\\end{array}"));
+        assert!(garbled("\\b,\\nu_{a}-\\chi^{2}\\c,"));
         // Legitimate formulas.
         for ok in [
             "\\mathrm{Re}=\\frac{\\rho uD}{\\eta}",
@@ -379,6 +411,8 @@ mod tests {
             "\\frac{}{x}+\\hfill{}y",
             "\\left.\\begin{cases}x&\\text{if }x>0\\\\0&\\text{otherwise}\\end{cases}\\right.",
             "\\letter",
+            "\\left\\{\\begin{matrix}a\\\\b\\end{matrix}\\right.\\quad\\{x\\}",
+            "\\dot{x}=\\delta\\,\\bar{u}+\\vec{v}\\cdot\\hat{n}\\\\{y}",
         ] {
             assert!(!garbled(ok), "{ok}");
         }
