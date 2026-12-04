@@ -152,6 +152,12 @@ fn table_cells(rows: &[String]) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// A row of a table shown as text (no grid): cells between " | ", without the empty
+/// cells at its end.
+fn fallback_row(r: &str) -> String {
+    r.replace('\u{AD}', "").trim_end_matches('\t').replace('\t', " | ")
+}
+
 fn md_table(rows: &[String]) -> Option<String> {
     let cells = table_cells(rows)?;
     let mut o = String::new();
@@ -490,7 +496,7 @@ pub fn to_markdown(doc: &ReflowDoc, image_path: &dyn Fn(&ReflowImage) -> String)
                     None if !rows.is_empty() => {
                         o.push_str("<details><summary>表のテキスト</summary>\n\n```text\n");
                         for r in rows {
-                            o.push_str(&r.replace('\u{AD}', "").replace('\t', " | "));
+                            o.push_str(&fallback_row(r));
                             o.push('\n');
                         }
                         o.push_str("```\n\n</details>\n\n");
@@ -714,7 +720,7 @@ pub fn to_html(doc: &ReflowDoc, o: &HtmlOptions) -> String {
                     h.push_str("</table></details>");
                 } else if !rows.is_empty() {
                     h.push_str("<details><summary>表のテキスト</summary><pre>");
-                    h.push_str(&esc_html(&rows.join("\n").replace('\u{AD}', "").replace('\t', " | ")));
+                    h.push_str(&esc_html(&rows.iter().map(|r| fallback_row(r)).collect::<Vec<_>>().join("\n")));
                     h.push_str("</pre></details>");
                 }
                 h.push_str("</figure>\n");
@@ -873,6 +879,13 @@ mod tests {
         assert!(t.starts_with("| Volcano | Depth | H2O |\n| --- | --- | --- |\n| A | 430 | 1.2 |\n"));
         assert!(t.contains("| note on the table |  |  |\n"));
         assert!(md_table(&["a\tb".to_string(), "c".to_string(), "d".to_string()]).is_none());
+    }
+
+    #[test]
+    fn rows_shown_as_text_keep_no_empty_cells_at_the_end() {
+        assert_eq!(fallback_row("n\t5\t\t1\t\t"), "n | 5 |  | 1");
+        assert_eq!(fallback_row("(ppm)\t\t\t"), "(ppm)");
+        assert_eq!(fallback_row("\tB\tC"), " | B | C");
     }
 
     #[test]

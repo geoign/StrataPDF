@@ -1988,12 +1988,14 @@ fn caption_kind(t: &str) -> Option<bool> {
 /// Whether the text right after a table caption is more of the caption (not the
 /// table's): the sentence after a bare "Table 1" label; a paragraph set smaller than
 /// the body between such a label and the table; the rest of a caption broken off
-/// mid-sentence.
-fn rest_of_caption(caption: &str, next: &str, next_lines: usize, smaller_than_body: bool, table_follows: bool) -> bool {
+/// mid-sentence. The last two only in the caption's column, or level with the caption
+/// in the next one (`in_column`: a caption set across two columns); text further off
+/// in the other column is running text.
+fn rest_of_caption(caption: &str, next: &str, next_lines: usize, smaller_than_body: bool, table_follows: bool, in_column: bool) -> bool {
     let bare = caption.split_whitespace().count() <= 3;
     (bare && next_lines <= 3 && (next.split_whitespace().count() >= 3 || next.trim_end().ends_with('.')))
-        || (bare && smaller_than_body && table_follows && prose_like(next))
-        || (smaller_than_body && !caption.trim_end().ends_with(['.', ':', '。']) && next.trim_start().starts_with(char::is_lowercase) && prose_like(next))
+        || (in_column && bare && smaller_than_body && table_follows && prose_like(next))
+        || (in_column && smaller_than_body && !caption.trim_end().ends_with(['.', ':', '。']) && next.trim_start().starts_with(char::is_lowercase) && prose_like(next))
 }
 
 fn numbered_heading_depth(t: &str) -> Option<u8> {
@@ -4083,6 +4085,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     let mut caption = caption;
                     // (Whether the table's region from the OCR engine is in.)
                     let mut ocr_region = false;
+                    // (The top of a heading that ends the table.)
+                    let mut heading_top: Option<f32> = None;
                     while let Some(t) = ordered.get(j) {
                         // The sentence after a bare "Table 1" label is the rest of the caption.
                         if j == i + 1
@@ -4094,6 +4098,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                                 t.lines.len(),
                                 t.size() < body * 0.97,
                                 ordered[j + 1..].iter().take(2).any(|n| n.kind == UnitKind::Figure || n.class == Some(strata_ocr::layout::TABLE)),
+                                (u.bbox.x1.min(t.bbox.x1) - u.bbox.x0.max(t.bbox.x0)) >= u.bbox.width().min(t.bbox.width()) * 0.5
+                                    || ((t.bbox.y0 - u.bbox.y0).abs() <= body && t.bbox.x0 >= u.bbox.x1 - 2.0),
                             )
                         {
                             caption.push(Span { text: " ".into(), style: Style::default(), link: None });
@@ -4139,6 +4145,9 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                         // (A heading, per the layout model, below the table's text
                         // starts the running text again.)
                         let heading = region.is_some() && matches!(t.class, Some(SECTION_HEADER | TITLE));
+                        if heading {
+                            heading_top = Some(t.bbox.y0);
+                        }
                         if running || heading || caption_kind(&tt).is_some() || (numbered_heading_depth(&tt).is_some() && s >= body * 0.97) {
                             break;
                         }
@@ -4147,7 +4156,16 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                         j += 1;
                     }
                     let rows = region.and_then(|r| crate::table::grid_rows(&p.rich, &row_lines, r)).unwrap_or_else(|| table_rows(&row_lines));
-                    match region.and_then(|r| crop(r, opts.image_scale, &mut doc)) {
+                    // (Cut short by a heading, the table's text may stop inside its box:
+                    // the picture takes the rules around it, down to the heading.)
+                    let picture = match (region, heading_top) {
+                        (Some(r), Some(y)) if y > r.y1 => {
+                            let e = crate::table::ruled_extent(&p.rich, r, body);
+                            Some(RectF { y1: e.y1.min(y), ..e })
+                        }
+                        _ => region,
+                    };
+                    match picture.and_then(|r| crop(r, opts.image_scale, &mut doc)) {
                         Some(img) => {
                             doc.nodes.push(Node::Table { image: img, caption, rows });
                             last_caption = Some((doc.nodes.len() - 1, size, u.bbox, p.page));
@@ -5274,16 +5292,51 @@ mod tests {
     fn the_rest_of_a_table_caption() {
         let long = "Masses of the samples taken in this study from the three sites of the survey, with the volume of each sample and the method used to weigh it.";
         // The sentence after a bare label.
-        assert!(rest_of_caption("Table 1", "Masses of the samples.", 1, false, true));
+        assert!(rest_of_caption("Table 1", "Masses of the samples.", 1, false, true, true));
         // A longer paragraph after a bare label: only when set small, with the table below.
-        assert!(rest_of_caption("Table 1", long, 6, true, true));
-        assert!(!rest_of_caption("Table 1", long, 6, false, true));
-        assert!(!rest_of_caption("Table 1", long, 6, true, false));
+        assert!(rest_of_caption("Table 1", long, 6, true, true, true));
+        assert!(!rest_of_caption("Table 1", long, 6, false, true, true));
+        assert!(!rest_of_caption("Table 1", long, 6, true, false, true));
         // A caption broken off mid-sentence, the rest set as a unit of its own.
-        assert!(rest_of_caption("Table 2. Masses of the samples taken at the", "three sites of the survey and the volume of each of them.", 2, true, false));
-        assert!(!rest_of_caption("Table 2. Masses of the samples.", "three sites of the survey and the volume of each of them.", 2, true, false));
+        let rest = "three sites of the survey and the volume of each of them.";
+        assert!(rest_of_caption("Table 2. Masses of the samples taken at the", rest, 2, true, false, true));
+        assert!(!rest_of_caption("Table 2. Masses of the samples.", rest, 2, true, false, true));
+        // Not running text of the other column of the page.
+        assert!(!rest_of_caption("Table 2. Masses of the samples taken at the", rest, 2, true, false, false));
+        assert!(!rest_of_caption("Table 1", long, 6, true, true, false));
         // Not the table's first row, even after a caption without a full stop.
-        assert!(!rest_of_caption("Table 3 Major elements", "sample wt% SiO2 TiO2", 1, true, true));
+        assert!(!rest_of_caption("Table 3 Major elements", "sample wt% SiO2 TiO2", 1, true, true, true));
+    }
+
+    #[test]
+    fn a_listing_in_a_monospaced_font_is_no_table() {
+        let line = |y: f32, cells: &[(f32, &str)], font: u16| {
+            let chars: Vec<crate::rich::RichChar> = cells
+                .iter()
+                .flat_map(|&(x, t)| t.chars().enumerate().map(move |(k, c)| (x + 5.0 * k as f32, c)))
+                .map(|(x, c)| {
+                    let g = rc(c, x, x + 5.0);
+                    crate::rich::RichChar { bbox: RectF { y0: y, y1: y + 10.0, ..g.bbox }, font, ..g }
+                })
+                .collect();
+            RichLine { bbox: chars.iter().fold(chars[0].bbox, |r, c| r.union(&c.bbox)), vertical: false, dir: [1.0, 0.0], joined: false, chars }
+        };
+        let rows = [(10.0, "Site", "Depth"), (30.0, "Alpha", "12.5"), (50.0, "Beta", "8.1")];
+        let page = RichPage {
+            fonts: vec![
+                crate::text::FontInfo::default(),
+                crate::text::FontInfo { monospaced: true, ..Default::default() },
+                // A Courier that the PDF does not flag as monospaced.
+                crate::text::FontInfo { name: "CourierNewPSMT".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let region = RectF { x0: 0.0, y0: 0.0, x1: 300.0, y1: 200.0 };
+        for (font, table) in [(0, true), (1, false), (2, false)] {
+            let lines: Vec<RichLine> = rows.iter().map(|&(y, a, b)| line(y, &[(10.0, a), (100.0, b)], font)).collect();
+            let refs: Vec<&RichLine> = lines.iter().collect();
+            assert_eq!(crate::table::grid_rows(&page, &refs, region).is_some(), table, "font {font}");
+        }
     }
 
     #[test]

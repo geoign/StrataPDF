@@ -198,6 +198,9 @@ pub struct TableStats {
     pub split_rows: usize,
     /// Lines of one segment that lie clear of the x range of all the other text.
     pub stray_lines: usize,
+    /// The most crowded cells below the first row whose second segment starts where
+    /// a crowded heading's does (a column whose gutter was not found).
+    pub missed_column: usize,
     /// Rows in the table.
     pub rows: usize,
 }
@@ -205,7 +208,8 @@ pub struct TableStats {
 impl TableStats {
     /// Whether the grid is too doubtful to show as a table: mostly rows of one cell
     /// (text set in a box, not a table), numbers that share a cell, many cells that
-    /// took two segments, rows split in two, or a line from beside the table.
+    /// took two segments, rows split in two, a line from beside the table, or a
+    /// column whose gutter was not found.
     pub fn doubtful(&self) -> bool {
         let rows = self.rows.max(1);
         self.multi_cell_rows * 2 < rows
@@ -213,6 +217,7 @@ impl TableStats {
             || self.crowded * 4 > rows
             || (self.split_rows >= 2 && self.split_rows * 10 >= rows)
             || self.stray_lines > 0
+            || self.missed_column >= 2
     }
 }
 
@@ -234,7 +239,13 @@ fn continues_row(prev: &[String], r: &[String], typical: usize, gap: f32, h: f32
 }
 
 /// [`build_table`] with the numbers behind its issues.
-pub(crate) fn build_grid(mut segs: Vec<Seg>, region: RectF, rulings: &[RectF], source: TableSource) -> (TableResult, TableStats) {
+pub(crate) fn build_grid(segs: Vec<Seg>, region: RectF, rulings: &[RectF], source: TableSource) -> (TableResult, TableStats) {
+    build_grid_sized(segs, region, rulings, source, None)
+}
+
+/// [`build_grid`] for text whose font `size` is known (the median of its characters),
+/// which tells rows set evenly apart from the lines of multi-line cells.
+pub(crate) fn build_grid_sized(mut segs: Vec<Seg>, region: RectF, rulings: &[RectF], source: TableSource, size: Option<f32>) -> (TableResult, TableStats) {
     let mut issues = Vec::new();
     let mut stats = TableStats::default();
     segs.retain(|s| !s.text.trim().is_empty());
@@ -280,7 +291,9 @@ pub(crate) fn build_grid(mut segs: Vec<Seg>, region: RectF, rulings: &[RectF], s
     let col_of = |x: f32| cuts.iter().filter(|c| x > **c).count();
 
     let mut table: Vec<(f32, f32, Vec<String>)> = Vec::new();
-    for (y0, y1, v, _) in &rows {
+    // Where the segments that crowded a cell start, by row (not after a note's mark).
+    let mut crowd_x: Vec<(usize, f32)> = Vec::new();
+    for (ri, (y0, y1, v, _)) in rows.iter().enumerate() {
         let mut cells = vec![String::new(); ncol];
         let mut v = v.clone();
         v.sort_by(|a, b| a.rect.x0.total_cmp(&b.rect.x0));
@@ -305,22 +318,51 @@ pub(crate) fn build_grid(mut segs: Vec<Seg>, region: RectF, rulings: &[RectF], s
                 if numbers_side_by_side(c, &s.text) {
                     stats.crowded_numbers += 1;
                 }
+                if c.chars().count() > 2 {
+                    crowd_x.push((ri, s.rect.x0));
+                }
             }
             *c = join_text(c, s.text.trim());
         }
         table.push((*y0, *y1, cells));
     }
+    // A heading crowded into the cell before it, with values below it crowded the
+    // same way: a column whose gutter was not found (long lines of the column before
+    // it run into it).
+    stats.missed_column = crowd_x
+        .iter()
+        .filter(|(r, _)| *r == 0)
+        .map(|(_, hx)| crowd_x.iter().filter(|(r, x)| *r > 0 && (x - hx).abs() <= 3.0).count())
+        .max()
+        .unwrap_or(0);
 
-    // Continuation lines of multi-line cells.
+    // Continuation lines of multi-line cells. (A line continues a row only where it
+    // follows the one above as closely as lines of text do, by under 1.6 times the
+    // font size: lines set wider apart are rows of their own. Where most lines with
+    // an empty first cell are set closer than the rows, it must also follow the line
+    // above by less than lines that start a row do.)
     let filled = |r: &Vec<String>| r.iter().filter(|c| !c.is_empty()).count();
     let typical = {
         let mut counts: Vec<usize> = table.iter().map(|r| filled(&r.2)).collect();
         counts.sort_unstable();
         counts.get(counts.len() / 2).copied().unwrap_or(0)
     };
+    let pitch: Vec<f32> = std::iter::once(0.0).chain(rows.windows(2).map(|w| (w[1].3.y0 + w[1].3.y1 - w[0].3.y0 - w[0].3.y1) * 0.5)).collect();
+    let row_pitch = {
+        let upper_quartile = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() * 3 / 4).copied()
+        };
+        let starts: Vec<f32> = (1..table.len()).filter(|&i| !table[i].2[0].is_empty()).map(|i| pitch[i]).collect();
+        if starts.len() >= 2 { upper_quartile(starts) } else { upper_quartile(pitch[1..].to_vec()) }.unwrap_or(0.0)
+    };
+    let (candidates, tight) = (1..table.len()).filter(|&i| table[i].2[0].is_empty()).fold((0, 0), |(c, t), i| (c + 1, t + (pitch[i] < row_pitch * 0.9) as usize));
+    let set_closer = tight >= 2 && tight * 2 >= candidates;
+    let close = |d: f32| size.is_none_or(|s| d <= s * 1.6) && (!set_closer || d < row_pitch * 0.9);
     let mut merged: Vec<(f32, f32, Vec<String>)> = Vec::new();
-    for r in table {
+    for (i, r) in table.into_iter().enumerate() {
         if let Some(prev) = merged.last_mut()
+            && close(pitch[i])
             && continues_row(&prev.2, &r.2, typical, r.0 - prev.1, (r.1 - r.0).max(1.0))
         {
             for (c, t) in prev.2.iter_mut().zip(&r.2) {
@@ -456,16 +498,42 @@ fn rulings(p: &RichPage, region: RectF) -> Vec<RectF> {
         .collect()
 }
 
+/// The region of a table's text grown to the rules drawn around and across it (the
+/// table's box): rules that come within `margin` of the region and are not much
+/// longer than the region itself (a rule between page columns is not the table's).
+pub(crate) fn ruled_extent(p: &RichPage, region: RectF, margin: f32) -> RectF {
+    let near = RectF { x0: region.x0 - margin, y0: region.y0 - margin, x1: region.x1 + margin, y1: region.y1 + margin };
+    rulings(p, near)
+        .into_iter()
+        .filter(|r| r.width() <= region.width() * 2.0 + margin && r.height() <= region.height() * 2.0 + margin)
+        .fold(region, |acc, r| acc.union(&r))
+}
+
 /// The rows of a table in the reflow (tab-separated cells, empty cells kept), from the
 /// segments of the table's own `lines` (text around the table that its region happens
 /// to cover stays out); None when no grid of two columns and two rows comes out.
 pub(crate) fn grid_rows(p: &RichPage, lines: &[&RichLine], region: RectF) -> Option<Vec<String>> {
+    // Text set mostly in a monospaced font is a listing (code, a data file), not a
+    // table, even where it falls into columns. (By the name too: some PDFs do not
+    // flag their Courier as monospaced.)
+    let monospaced = |f: &crate::text::FontInfo| {
+        let n = f.name.to_ascii_lowercase();
+        f.monospaced || ["courier", "consolas", "menlo", "typewriter", "cmtt", "sftt"].iter().any(|k| n.contains(k)) || (n.contains("mono") && !n.contains("monotype"))
+    };
+    let (mono, all) = lines.iter().flat_map(|l| l.chars.iter()).filter(|c| !c.c.is_whitespace()).fold((0usize, 0usize), |(m, a), c| {
+        (m + p.fonts.get(c.font as usize).is_some_and(monospaced) as usize, a + 1)
+    });
+    if mono * 2 > all {
+        return None;
+    }
     let mut segs = Vec::new();
     for l in lines {
         line_segments(l, region, false, &mut segs);
     }
+    let mut sizes: Vec<f32> = lines.iter().flat_map(|l| l.chars.iter()).filter(|c| !c.c.is_whitespace()).map(|c| c.size).collect();
+    sizes.sort_by(f32::total_cmp);
     let r = rulings(p, region);
-    let (t, stats) = build_grid(segs, region, &r, TableSource::TextLayer);
+    let (t, stats) = build_grid_sized(segs, region, &r, TableSource::TextLayer, sizes.get(sizes.len() / 2).copied());
     if t.rows.len() < 2 || t.cols() < 2 || stats.doubtful() {
         return None;
     }
@@ -730,6 +798,94 @@ mod tests {
         let (_, stats) = build_grid(segs, region(), &[], TableSource::TextLayer);
         assert_eq!(stats.crowded, 1);
         assert_eq!(stats.segs, 5);
+    }
+
+    #[test]
+    fn evenly_set_lines_are_rows_of_their_own() {
+        // Lines of 8-point text 15 apart (the heading a little further), first cells
+        // left empty under a label that spans them: every line is a row (the lines of
+        // a cell would sit closer).
+        let lines = |pitch: f32| {
+            let h = pitch - 2.0;
+            let mut segs = vec![seg_h(10.0, 10.0, 60.0, h, "Period"), seg_h(110.0, 10.0, 150.0, h, "Epoch"), seg_h(210.0, 10.0, 260.0, h, "Rock")];
+            for (k, (period, epoch, rock)) in [("Q", "Holocene", "Gravel"), ("", "Pleistocene", "Sand"), ("N", "Pliocene", "Silt"), ("", "Miocene", "Tuff")].into_iter().enumerate() {
+                let y = 13.0 + pitch * (k + 1) as f32;
+                if !period.is_empty() {
+                    segs.push(seg_h(10.0, y, 30.0, h, period));
+                }
+                segs.push(seg_h(110.0, y, 160.0, h, epoch));
+                segs.push(seg_h(210.0, y, 250.0, h, rock));
+            }
+            segs
+        };
+        let (t, stats) = build_grid_sized(lines(15.0), region(), &[], TableSource::TextLayer, Some(8.0));
+        assert_eq!(stats.continuations, 0);
+        assert_eq!(t.rows.len(), 5);
+        assert_eq!(t.rows[2], vec!["", "Pleistocene", "Sand"]);
+        // 10 apart, as lines of text are set: lines with empty first cells continue the
+        // row above.
+        let (t, stats) = build_grid_sized(lines(10.0), region(), &[], TableSource::TextLayer, Some(8.0));
+        assert_eq!(stats.continuations, 2);
+        assert_eq!(t.rows[1], vec!["Q", "Holocene Pleistocene", "Gravel Sand"]);
+    }
+
+    #[test]
+    fn second_lines_of_cells_no_closer_than_the_rows() {
+        // 7-point text: the second lines of cells 8 below the first, the next row 7
+        // below them (the first row 8 below the heading). The rows are not set apart:
+        // the second lines join their rows.
+        let mut segs = vec![seg_h(10.0, 10.0, 60.0, 7.0, "Term"), seg_h(110.0, 10.0, 160.0, 7.0, "Definition")];
+        let mut y = 18.0;
+        for term in ["Drive", "Core", "Gap"] {
+            segs.push(seg_h(10.0, y, 40.0, 7.0, term));
+            segs.push(seg_h(110.0, y, 260.0, 7.0, "The part of a core that is"));
+            segs.push(seg_h(110.0, y + 8.0, 200.0, 7.0, "taken in one run."));
+            y += 15.0;
+        }
+        let (t, stats) = build_grid_sized(segs, region(), &[], TableSource::TextLayer, Some(7.0));
+        assert_eq!(stats.continuations, 3);
+        assert_eq!(t.rows[2], vec!["Core", "The part of a core that is taken in one run."]);
+    }
+
+    #[test]
+    fn a_column_whose_gutter_is_covered() {
+        // Long references run into the last column, so no gutter shows: its heading
+        // and some of its values crowd the cells of the column before it.
+        let big = RectF { x0: 0.0, y0: 0.0, x1: 300.0, y1: 450.0 };
+        let mut segs = vec![seg(10.0, 10.0, 60.0, "Feature"), seg(100.0, 10.0, 140.0, "Reference"), seg(150.0, 10.0, 190.0, "Model")];
+        for k in 0..20 {
+            let y = 30.0 + 20.0 * k as f32;
+            segs.push(seg(10.0, y, 40.0, &format!("F{k}")));
+            if k % 7 == 0 {
+                segs.push(seg(100.0, y, 140.0, "Author 2007"));
+                segs.push(seg(150.0, y, 190.0, "Other 2018"));
+            } else {
+                segs.push(seg(100.0, y, 200.0, "Author and Coauthor 1993"));
+            }
+        }
+        let (_, stats) = build_grid(segs, big, &[], TableSource::TextLayer);
+        assert_eq!(stats.missed_column, 3, "{stats:?}");
+        assert!(stats.crowded * 4 <= stats.rows && stats.doubtful(), "{stats:?}");
+    }
+
+    #[test]
+    fn the_rules_around_a_table() {
+        let rule = |x0: f32, y0: f32, x1: f32, y1: f32| RichBlock::Vector { bbox: RectF { x0, y0, x1, y1 } };
+        let page = RichPage {
+            blocks: vec![
+                // The table's box: rules wider than its text, the bottom one a little
+                // below the last row, a rule down the middle.
+                rule(50.0, 98.0, 250.0, 98.5),
+                rule(50.0, 155.0, 250.0, 155.5),
+                rule(150.0, 98.0, 150.5, 155.5),
+                // A rule between the page's columns, and one far below.
+                rule(205.0, 0.0, 205.5, 800.0),
+                rule(50.0, 300.0, 250.0, 300.5),
+            ],
+            ..Default::default()
+        };
+        let text = RectF { x0: 100.0, y0: 100.0, x1: 200.0, y1: 150.0 };
+        assert_eq!(ruled_extent(&page, text, 10.0), RectF { x0: 50.0, y0: 98.0, x1: 250.0, y1: 155.5 });
     }
 
     #[test]
