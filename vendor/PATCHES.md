@@ -12,6 +12,10 @@
 - `src/context.rs`: `raw_context()` exposes the calling thread's `fz_context` for direct FFI calls.
 - `src/image.rs`: `Image::from_raw_keep()` wraps an image found in a structured-text page
   (used to save embedded images).
+- `src/page.rs`: `Page::as_raw()`; `src/text_page.rs`: `TextPage::from_raw()`;
+  `src/display_list.rs`: `DisplayList::from_raw()` made public. Reflow runs a page with a
+  cookie through its own C shim (`crates/strata-core/src/page_run.c`) to stop a page that runs
+  too long, and wraps the results.
 
 ## mupdf-sys 0.8.0 (AGPL-3.0): MuPDF 1.27.2 with security fixes
 Not vendored here (MuPDF is about 65 MB): `Cargo.toml` patches it to branch

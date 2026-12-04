@@ -138,6 +138,16 @@ impl TextPage {
         self.inner.as_ptr()
     }
 
+    /// StrataPDF patch: takes ownership of a structured-text page made by a direct
+    /// MuPDF call (an extraction run with a cookie).
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be null (an error) or a valid `fz_stext_page` that nothing else drops.
+    pub unsafe fn from_raw(ptr: *mut fz_stext_page) -> Result<Self, Error> {
+        NonNull::new(ptr).map(|inner| Self { inner }).ok_or(Error::UnexpectedNullPtr)
+    }
+
     pub fn to_html(&self, id: i32, full: bool) -> Result<String, Error> {
         let mut buf = Buffer::with_capacity(8192);
 

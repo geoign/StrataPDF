@@ -123,6 +123,9 @@ pub struct ReflowDoc {
     /// Quality of the text layer another program's OCR left on scanned pages (`None`
     /// without such pages).
     pub ocr_layer: Option<crate::ocrq::LayerQuality>,
+    /// Pages left out (0-based) and why: MuPDF could not load or run them, or ran past
+    /// the time limit (`STRATA_PAGE_TIME_LIMIT`).
+    pub skipped: Vec<(u32, String)>,
 }
 
 impl ReflowDoc {
@@ -3166,19 +3169,47 @@ fn vertical_text_area(units: &[Unit], body: f32) -> (f32, f32) {
     if top > bottom { (0.0, 0.0) } else { (top, bottom) }
 }
 
+/// Runs a page with MuPDF within the time limit; a page that runs past it is run once
+/// more without its structure tree (see [`crate::doc::drop_struct_parents`]).
+fn run_page<T>(eng: &Engine, page: u32, run: impl Fn() -> Result<T, crate::doc::RunError>) -> Result<T, crate::doc::RunError> {
+    match run() {
+        Err(crate::doc::RunError::TimedOut(_)) if crate::doc::drop_struct_parents(eng, page as i32) => {
+            log::warn!("page {}: MuPDF ran past the time limit; running it again without its structure tree", page + 1);
+            run()
+        }
+        r => r,
+    }
+}
+
+/// A page's display list (with annotations), within the time limit.
+fn page_display_list(eng: &Engine, page: u32, limit: Option<std::time::Duration>) -> Option<mupdf::DisplayList> {
+    let pg = eng.load_page(page as i32).ok()?;
+    run_page(eng, page, || crate::doc::display_list_within(&pg, true, limit)).ok()
+}
+
 fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + Sync), cancel: &AtomicBool, ocr: &crate::ocr::OcrStore, serial: bool) -> Result<Option<ReflowDoc>, String> {
     let n = eng.page_count().map_err(|e| e.to_string())?.max(0) as usize;
     let total = n * 3;
     // `STRATA_DEBUG_TIMING`: time of each stage on stderr.
     let timing = std::env::var("STRATA_DEBUG_TIMING").is_ok();
     let t_start = std::time::Instant::now();
+    // A page that MuPDF cannot run in this time is left out (`ReflowDoc::skipped`).
+    let limit = crate::doc::page_time_limit();
+    let mut skipped: Vec<(u32, String)> = Vec::new();
     // Pass 1: extraction.
     let mut pages = Vec::with_capacity(n);
     for p in 0..n {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let Ok(page) = eng.load_page(p as i32) else { continue };
+        let page = match eng.load_page(p as i32) {
+            Ok(page) => page,
+            Err(e) => {
+                log::warn!("page {}: left out: {e}", p + 1);
+                skipped.push((p as u32, e.to_string()));
+                continue;
+            }
+        };
         let b = page.bounds().map_err(|e| e.to_string())?;
         // Without table hunting: it takes the indent of a paragraph's first line
         // for a table column and cuts the first character off into a cell of its
@@ -3190,8 +3221,15 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         if content_bytes(&eng, p as i32) > 4 << 20 {
             flags &= !mupdf::TextPageFlags::SEGMENT;
         }
-        let tp = page.to_text_page(flags | mupdf::TextPageFlags::COLLECT_VECTORS);
-        let Ok(tp) = tp else { continue };
+        let tp = match run_page(eng, p as u32, || crate::doc::text_page_within(&page, flags | mupdf::TextPageFlags::COLLECT_VECTORS, limit)) {
+            Ok(tp) => tp,
+            Err(e) => {
+                log::warn!("page {}: left out: {e}", p + 1);
+                drops::record(p as u32, "not-extracted", &e.to_string(), RectF::from(b), String::new);
+                skipped.push((p as u32, e.to_string()));
+                continue;
+            }
+        };
         let mut rich = RichPage::from_page(&page, &tp, b.width(), b.height());
         if drops::on() {
             for l in rich.blocks.iter().filter_map(|b| if let RichBlock::Text { lines, .. } = b { Some(lines) } else { None }).flatten() {
@@ -3292,7 +3330,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             let end = (start + batch).min(pages.len());
             for p in &mut pages[start..end] {
                 if !p.ocr && layout_worth(p) {
-                    p.dl = eng.load_page(p.page as i32).ok().and_then(|pg| pg.to_display_list(true).ok());
+                    p.dl = page_display_list(eng, p.page, limit);
                 }
             }
             run_layout(&model, &mut pages[start..end], serial, cancel, &|done| progress(n + start + done, total));
@@ -3307,7 +3345,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
     }
 
     // Pass 2: per page layout and classification.
-    let mut doc = ReflowDoc { vertical, ..Default::default() };
+    let mut doc = ReflowDoc { vertical, skipped, ..Default::default() };
     // Another program's OCR text on scanned pages: a poor one is worth reading again.
     let foreign: Vec<String> = pages.iter().filter(|p| p.scan && !p.ocr).map(|p| page_text(&p.rich)).collect();
     doc.ocr_layer = crate::ocrq::LayerQuality::assess_document(&foreign, pages.len());
@@ -3524,7 +3562,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             (up + dn >= 40 && up + dn > upright * 3).then_some(dn > up)
         };
         let crop = |bbox: RectF, scale: f32, doc: &mut ReflowDoc| -> Option<usize> {
-            let dl = page_dl.get_or_init(|| eng.load_page(p.page as i32).ok().and_then(|pg| pg.to_display_list(true).ok())).as_ref()?;
+            let dl = page_dl.get_or_init(|| page_display_list(eng, p.page, limit)).as_ref()?;
             let pad = RectF { x0: bbox.x0 - 2.0, y0: bbox.y0 - 2.0, x1: bbox.x1 + 2.0, y1: bbox.y1 + 2.0 };
             let t_crop = std::time::Instant::now();
             let (w, h, png) = render_region_png(dl, pad, scale).ok()?;

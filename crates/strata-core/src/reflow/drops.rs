@@ -16,8 +16,8 @@
 //! `line-numbers`, `figure-label`, `figure-text` (lettering inside a picture),
 //! `inside-figure`, `number-joined-to-heading` (kept, in the heading), `junk-glyphs`,
 //! `ocr-figure-lettering`, `ocr-panel-labels`, `caption-of-failed-crop`. Pages:
-//! `cover-sheet`, `page-image` (the page's text, shown as an image).
-//! Nodes emptied after layout: `page-number`,
+//! `cover-sheet`, `page-image` (the page's text, shown as an image), `not-extracted`
+//! (MuPDF failed or ran past the time limit). Nodes emptied after layout: `page-number`,
 //! `kicker`. Folded: `formula` (note `latex` or `image`), `table` (note `rows`).
 //!
 //! `STRATA_DEBUG_UNITS=<page>` also lists that page's entries on stderr.
