@@ -3172,17 +3172,16 @@ fn tidy_latex(l: &str) -> Option<String> {
     Some(out.trim().to_string()).filter(|s| !s.is_empty() && !strata_ocr::formula::garbled(s))
 }
 
-/// Two kana or kanji in a formula's text, or one in a short text: the formula model
-/// reads no Japanese ("ヨ" comes out as "\Xi", "位置" as a matrix of "\sharp"), so the
-/// crop reads better. (Kanji that OCR puts for math signs, "一" for a minus, and the
-/// middle dot used as a product, do not count.)
-fn japanese_formula_text(text: &str) -> bool {
-    let (mut n, mut ja) = (0usize, 0usize);
-    for c in text.chars().filter(|c| !c.is_whitespace()) {
-        n += 1;
-        ja += (matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}') && !"一二三十口工卜丶".contains(c)) as usize;
-    }
-    ja >= 2 || (ja == 1 && n <= 5)
+/// Japanese in a formula's text: two kana or kanji side by side (spaces between them
+/// do not count), or any in a box taller than wide (a column of vertical writing taken
+/// for a formula). The formula model reads no Japanese ("ヨ" comes out as "\Xi", "位置"
+/// as a matrix of "\sharp"), so the crop reads better. A scan's OCR layer also puts
+/// stray kanji into real formulas ("÷禽v 砿" for a sum), which do not count; nor do
+/// kanji that OCR puts for math signs ("一" for a minus) or the middle dot.
+fn japanese_formula_text(text: &str, bbox: RectF) -> bool {
+    let ja = |c: char| matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}') && !"一二三十口工卜丶".contains(c);
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    chars.windows(2).any(|w| ja(w[0]) && ja(w[1])) || (bbox.height() > bbox.width() && chars.iter().any(|&c| ja(c)))
 }
 
 /// Words of prose from other lines inside a formula's box: the crop of a unit whose
@@ -4266,7 +4265,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                 if let Some(img) = crop(u.bbox, opts.formula_scale, &mut doc) {
                     let (latex, number) = match &opts.formula {
                         // Text the formula model cannot read is left as the crop.
-                        Some(f) if !japanese_formula_text(&text) && prose_in_box(u, &p.rich) < 3 => {
+                        Some(f) if !japanese_formula_text(&text, u.bbox) && prose_in_box(u, &p.rich) < 3 => {
                             let png = &doc.images[img].png;
                             match image::load_from_memory(png).map(|i| i.to_rgb8()).ok().and_then(|i| f.to_latex(&i).ok()) {
                                 Some(l) if !l.is_empty() => {
@@ -5412,14 +5411,19 @@ mod tests {
 
     #[test]
     fn japanese_in_formula_text() {
-        assert!(japanese_formula_text("［位 置］32°53′N, 131°0′E"));
-        assert!(japanese_formula_text("ヨ ζ Q"));
-        assert!(japanese_formula_text("く ‘ ←"));
-        // OCR's kanji for math signs, the middle dot for a product, one stray kanji in a long text.
-        assert!(!japanese_formula_text("x 二 a 一 b"));
-        assert!(!japanese_formula_text("a・b ＝ c"));
-        assert!(!japanese_formula_text("[Ol/(Ol+Qz+Pl)] 匸 x"));
-        assert!(!japanese_formula_text("휕M 휕t + 휕 휕x"));
+        let wide = RectF { x0: 0.0, y0: 0.0, x1: 120.0, y1: 20.0 };
+        let tall = RectF { x0: 0.0, y0: 0.0, x1: 9.0, y1: 40.0 };
+        assert!(japanese_formula_text("［位 置］32°53′N, 131°0′E", wide));
+        assert!(japanese_formula_text("ヨ邸 ζ Q", wide));
+        // One kana or kanji at a time in a column of vertical writing.
+        assert!(japanese_formula_text("く ‘ ←", tall));
+        assert!(japanese_formula_text("O幽α", tall));
+        // OCR's kanji for math signs, the middle dot for a product, stray kanji in a formula.
+        assert!(!japanese_formula_text("x 二 a 一 b", wide));
+        assert!(!japanese_formula_text("a・b ＝ c", wide));
+        assert!(!japanese_formula_text("[Ol/(Ol+Qz+Pl)] 匸 x", wide));
+        assert!(!japanese_formula_text("÷禽v 砿", wide));
+        assert!(!japanese_formula_text("휕M 휕t + 휕 휕x", tall));
     }
 
     #[test]
