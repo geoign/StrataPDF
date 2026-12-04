@@ -2835,14 +2835,29 @@ fn line_apart(head: &RichLine, other: &RichLine, fonts: &[FontInfo]) -> bool {
     let name = |c: &crate::rich::RichChar| fonts.get(c.font as usize).map_or("", |f| f.name.rsplit('+').next().unwrap_or(""));
     let bold = |ink: &[crate::rich::RichChar]| !ink.is_empty() && ink.iter().all(|c| c.bold || fonts.get(c.font as usize).is_some_and(font_bold));
     let (h, o) = (ink(head), ink(other));
-    // The font that carries most of the line.
-    let main = h.iter().map(name).max_by_key(|f| h.iter().filter(|c| name(c) == *f).count());
+    // The font that carries most of the line; of a Japanese line, most of its Japanese
+    // (Latin words in it are set in a font of their own, in headings as in the text).
+    let cjk = h.iter().any(|c| is_cjk(c.c));
+    let own = |c: &&crate::rich::RichChar| !cjk || is_cjk(c.c);
+    let main = h.iter().filter(own).map(name).max_by_key(|f| h.iter().filter(own).filter(|c| name(c) == *f).count());
     main.is_some_and(|f| !o.iter().any(|c| name(c) == f)) || (bold(&h) && !bold(&o))
 }
 
+/// The first line of a Japanese block set apart from the line under it, as a heading
+/// over its paragraph; not the rest of a letter-spaced heading on the same baseline
+/// ("IV．試" + "料"), nor a line that stops on a particle in mid-sentence ("…が" +
+/// "ある。").
+fn japanese_head_over_text(first: &RichLine, next: &RichLine, fonts: &[FontInfo]) -> bool {
+    let t = first.text();
+    let t = t.trim_end();
+    let below = next.bbox.y0 >= (first.bbox.y0 + first.bbox.y1) / 2.0;
+    t.chars().any(is_cjk) && below && !t.ends_with(['が', 'を', 'に', 'は', 'の', 'で', 'と', 'も', 'や', 'へ']) && line_apart(first, next, fonts)
+}
+
 /// The line of a text unit, below its first, that is a numbered heading run into the
-/// block: short, with section numbering, after a line that ends a sentence, and set
-/// apart from that line, as from the line after it, if any.
+/// block: short, with section numbering, after a line that ends a sentence (in words:
+/// not a list number "1." of a doubled text layer), and set apart from that line, as
+/// from the line after it, if any.
 fn closing_heading_line(u: &Unit, fonts: &[FontInfo], body: f32) -> Option<usize> {
     let apart = |head: &RichLine, other: &RichLine| line_apart(head, other, fonts);
     if matches!(u.class, Some(strata_ocr::layout::TABLE | PICTURE | CAPTION | FOOTNOTE | PAGE_HEADER | PAGE_FOOTER)) {
@@ -2858,6 +2873,7 @@ fn closing_heading_line(u: &Unit, fonts: &[FontInfo], body: f32) -> Option<usize
             && !t.ends_with(['。', '．', ',', '，', '、', ';', '.'])
             && heading_number(t).is_some()
             && ends_sentence(&u.lines[k - 1].text())
+            && u.lines[k - 1].text().chars().filter(|c| c.is_alphabetic()).count() >= 2
             && apart(l, &u.lines[k - 1])
             && u.lines.get(k + 1).is_none_or(|n| apart(l, n))
     })
@@ -3496,7 +3512,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     let ft = ft.trim();
                     // (Or a full line of a Japanese paper set apart from the text under it:
                     // "4）試料の分析" in bold over its paragraph.)
-                    let short = first.bbox.x1 < u.bbox.x1 - body * 3.0 || (ft.chars().any(is_cjk) && line_apart(first, &u.lines[1], &p.rich.fonts));
+                    let short = first.bbox.x1 < u.bbox.x1 - body * 3.0 || japanese_head_over_text(first, &u.lines[1], &p.rich.fonts);
                     if !(short && ft.chars().count() <= 60 && heading_number(ft).is_some() && !ft.ends_with(['。', ',', '、', ';', '.'])) {
                         break;
                     }
@@ -5032,6 +5048,34 @@ mod tests {
         let mut u = block(1, "本文の続きで文が終わる．");
         u.lines.push(line_at("次の節の本文がここから始まりさらに続く", 0.0, 36.0, 0));
         assert_eq!(closing_heading_line(&u, &fonts, body), Some(2));
+        // After a bare list number (of a doubled text layer): no.
+        let u = unit_of(vec![line_at("1.", 0.0, 0.0, 0), line_at("3.2 Next section", 0.0, 12.0, 1), line_at("The text of the section goes on here.", 0.0, 24.0, 0)]);
+        assert_eq!(closing_heading_line(&u, &fonts, body), None);
+    }
+
+    #[test]
+    fn japanese_heading_over_its_text() {
+        let font = |name: &str| FontInfo { name: name.into(), bold: false, italic: false, monospaced: false, serif: false };
+        let fonts = [font("Mincho"), font("Gothic"), font("Latin-Bold"), font("Latin")];
+        // A heading in another font over its paragraph.
+        let head = line_at("4）試料の分析", 0.0, 0.0, 1);
+        assert!(japanese_head_over_text(&head, &line_at("本文がここから始まる。", 0.0, 12.0, 0), &fonts));
+        // The rest of a letter-spaced heading on the same baseline, or a line that stops
+        // on a particle: no.
+        assert!(!japanese_head_over_text(&head, &line_at("法", 100.0, 0.0, 0), &fonts));
+        assert!(!japanese_head_over_text(&line_at("１．試料の分析が", 0.0, 0.0, 1), &line_at("ある。", 0.0, 12.0, 0), &fonts));
+        // Latin words in a bold font of their own, the Japanese in the text's font: by
+        // its Japanese, the line is not apart.
+        let latin = |mut l: RichLine, f: u16| {
+            for c in l.chars.iter_mut().filter(|c| c.c.is_ascii_alphabetic()) {
+                c.font = f;
+            }
+            l
+        };
+        let mixed = latin(line_at("１．試料（Samples of the study area）", 0.0, 0.0, 0), 2);
+        let text = latin(line_at("を述べる。Samples were taken", 0.0, 12.0, 0), 3);
+        assert!(!line_apart(&mixed, &text, &fonts));
+        assert!(line_apart(&latin(line_at("１．試料（Samples）", 0.0, 0.0, 1), 2), &text, &fonts));
     }
 
     #[test]
