@@ -248,7 +248,7 @@ pub fn build_table(mut segs: Vec<Seg>, region: RectF, rulings: &[RectF], source:
 }
 
 /// Split structured-text lines inside the region into segments at wide gaps.
-fn segments_from_rich(p: &RichPage, region: RectF) -> Vec<Seg> {
+pub(crate) fn segments_from_rich(p: &RichPage, region: RectF) -> Vec<Seg> {
     let mut out = Vec::new();
     for b in &p.blocks {
         let RichBlock::Text { lines, .. } = b else { continue };
@@ -303,7 +303,7 @@ fn segments_from_rich(p: &RichPage, region: RectF) -> Vec<Seg> {
     out
 }
 
-fn rulings(p: &RichPage, region: RectF) -> Vec<RectF> {
+pub(crate) fn rulings(p: &RichPage, region: RectF) -> Vec<RectF> {
     p.blocks
         .iter()
         .filter_map(|b| match b {
@@ -427,4 +427,17 @@ mod tests {
         let t = build_table(segs, region(), &lines, TableSource::TextLayer);
         assert_eq!(t.to_csv(), "\"a, b\",c\r\n\"d\"\"e\",f\r\n");
     }
+}
+
+/// The rows of a table in the reflow (tab-separated cells, empty cells kept), from the
+/// segments of the page inside `region`; None when no grid of two columns and two rows
+/// comes out.
+pub(crate) fn grid_rows(p: &RichPage, region: RectF) -> Option<Vec<String>> {
+    let segs: Vec<Seg> = segments_from_rich(p, region).into_iter().map(|s| Seg { rect: s.rect, text: s.text.replace('^', "") }).collect();
+    let r = rulings(p, region);
+    let t = build_table(segs, region, &r, TableSource::TextLayer);
+    if t.rows.len() < 2 || t.cols() < 2 {
+        return None;
+    }
+    Some(t.rows.iter().map(|row| row.iter().map(|c| c.trim().replace('\u{25E6}', "\u{B0}")).collect::<Vec<_>>().join("\t")).collect())
 }
