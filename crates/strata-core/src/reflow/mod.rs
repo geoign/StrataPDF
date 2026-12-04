@@ -1024,9 +1024,12 @@ fn attach_drop_caps(units: Vec<Unit>, body: f32) -> Vec<Unit> {
             let mut first: Vec<crate::rich::RichChar> = cap.lines.into_iter().flat_map(|l| l.chars).filter(|c| !c.c.is_whitespace()).collect();
             // At the paragraph's type size (the cap's size would read as a heading).
             let size = line.chars.first().map_or(body, |c| c.size);
+            // (On the line's baseline too.)
+            let base = line.chars.first().map_or(line.bbox.y1, |c| c.origin[1]);
             for c in &mut first {
                 c.size = size;
                 c.bbox = RectF { x0: line.bbox.x0 - size * 0.6, x1: line.bbox.x0, y0: line.bbox.y0, y1: line.bbox.y1 };
+                c.origin = [c.bbox.x0, base];
             }
             first.append(&mut line.chars);
             line.chars = first;
@@ -2413,7 +2416,9 @@ fn join_hyphenated(prev: &mut Vec<Span>, next: &str, lex: &hyphen::Lexicon) -> b
     let keep = match (hyphen::word_before_hyphen(t), hyphen::word_after(next)) {
         // An en dash between words or numbers ("lithosphere–asthenosphere") stays.
         _ if h == '–' => true,
-        _ if h == '\u{00AD}' => false,
+        // A soft hyphen is a word broken by the typesetter; between numbers, where
+        // nothing is hyphenated, a range a font encodes as U+00AD ("112­" / "118").
+        _ if h == '\u{00AD}' => before.is_some_and(|c| c.is_ascii_digit()) && next.trim_start().starts_with(|c: char| c.is_ascii_digit()),
         // "GE-" / "OFON": the joined word is in the document.
         (Some(a), None) if hyphen::word_after_any(next).is_some_and(|b| lex.has_word(&format!("{a}{b}"))) => false,
         (Some(a), Some(b)) => lex.keep_hyphen(a, b),
@@ -2425,6 +2430,10 @@ fn join_hyphenated(prev: &mut Vec<Span>, next: &str, lex: &hyphen::Lexicon) -> b
     s.text.truncate(len);
     if !keep {
         s.text.truncate(len - h.len_utf8());
+    } else if h == '\u{00AD}' {
+        // (Soft hyphens left in the text are dropped later.)
+        s.text.truncate(len - h.len_utf8());
+        s.text.push('-');
     }
     true
 }
@@ -2498,12 +2507,82 @@ fn ocr_superscripts(s: Span) -> Vec<Span> {
     out
 }
 
+/// How superscripts and subscripts are told from the text beside them: by the
+/// glyph origin against the line's baseline, or by the centre of the glyph box
+/// against the centre of the line's box. `STRATA_SUPSUB=bbox|origin` chooses
+/// (for comparisons); the default is [`SupSubRule::Origin`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SupSubRule {
+    Bbox,
+    Origin,
+}
+
+fn supsub_rule() -> SupSubRule {
+    static RULE: std::sync::OnceLock<SupSubRule> = std::sync::OnceLock::new();
+    *RULE.get_or_init(|| match std::env::var("STRATA_SUPSUB").as_deref() {
+        Ok("bbox") => SupSubRule::Bbox,
+        _ => SupSubRule::Origin,
+    })
+}
+
+/// The baseline each glyph of a line is raised or lowered from, as a distance
+/// along `n`, the unit vector across the line `dir` that points below it: the
+/// line's baseline (the median origin of its letters and digits at its type size
+/// `med`, neither smaller nor much larger), or, where the nearest such glyph
+/// before it (or else after it) lies well off that, the origin of that glyph. That
+/// glyph is the one a superscript or subscript belongs to, and the line's glyphs
+/// need not share one baseline (the numerators and denominators of a formula set
+/// as one line); a letter an equation editor set a little low (an "ε" before its
+/// subscript) is on the line's baseline. Signs do not count: they can be raised at full size
+/// (the minus of "10−3" taken from a symbol font). None where the line has no
+/// letter or digit at its size.
+fn glyph_baselines(chars: &[crate::rich::RichChar], dir: [f32; 2], med: f32) -> ([f32; 2], Vec<Option<f32>>) {
+    let len = dir[0].hypot(dir[1]);
+    let n = if len > 0.01 { [-dir[1] / len, dir[0] / len] } else { [0.0, 1.0] };
+    let base = |c: &crate::rich::RichChar| (c.c.is_alphanumeric() && c.size >= med * 0.8 && c.size <= med * 1.25).then(|| c.origin[0] * n[0] + c.origin[1] * n[1]);
+    let mut all: Vec<f32> = chars.iter().filter_map(base).collect();
+    all.sort_by(f32::total_cmp);
+    let Some(&line) = all.get(all.len() / 2) else { return (n, vec![None; chars.len()]) };
+    let snap = |b: f32| if (b - line).abs() <= med * 0.1 { line } else { b };
+    let mut at: Vec<Option<f32>> = Vec::with_capacity(chars.len());
+    let mut last = None;
+    for c in chars {
+        at.push(last);
+        last = base(c).map(snap).or(last);
+    }
+    let mut next = None;
+    for (k, c) in chars.iter().enumerate().rev() {
+        if at[k].is_none() {
+            at[k] = next;
+        }
+        next = base(c).map(snap).or(next);
+    }
+    (n, at)
+}
+
+/// Raised (superscript) or lowered (subscript): how far the origin of a glyph set
+/// smaller than its line lies off the baseline `base` along `n`
+/// ([`glyph_baselines`]), in the line's type size `med`. A glyph on the baseline
+/// is neither, however small (small capitals, a smaller font in the line).
+fn raised_or_lowered(c: &crate::rich::RichChar, n: [f32; 2], base: f32, med: f32) -> (bool, bool) {
+    let off = c.origin[0] * n[0] + c.origin[1] * n[1] - base;
+    (off < -med * SUP_RISE, off > med * SUB_DROP)
+}
+
+/// Least rise of a superscript and drop of a subscript, in the line's type size.
+/// (In the sample of 99 papers, glyphs on the baseline lie within 0.01 of it,
+/// subscripts 0.08 to 0.75 below and superscripts 0.23 to 1.0 above.)
+const SUP_RISE: f32 = 0.12;
+const SUB_DROP: f32 = 0.05;
+
 fn spans_of(u: &Unit, fonts: &[FontInfo], links: &[(RectF, String)], vertical: bool, scan: bool, lex: &hyphen::Lexicon) -> Vec<Span> {
     let mut spans: Vec<Span> = Vec::new();
     let mut prev_last: Option<char> = None;
     for (li, l) in u.lines.iter().enumerate() {
         let med = line_size(l);
         let lcy = (l.bbox.y0 + l.bbox.y1) * 0.5;
+        // (Vertical text and OCR, whose glyphs have no baseline of their own, go by the boxes.)
+        let by_origin = !(vertical || scan || l.vertical || supsub_rule() == SupSubRule::Bbox);
         let first = l.chars.first().map(|c| c.c);
         if li > 0 && !vertical && join_hyphenated(&mut spans, &l.text(), lex) {
             // Joined at a hyphen, without a space.
@@ -2536,18 +2615,24 @@ fn spans_of(u: &Unit, fonts: &[FontInfo], links: &[(RectF, String)], vertical: b
         }
         let cleaned = if vertical { l.chars.clone() } else { chars::clean_line(&l.chars, fonts, scan, is_math_font) };
         let cleaned = if scan { chars::drop_cjk_spaces(cleaned) } else { cleaned };
-        for c in &attach_accents(&cleaned) {
+        let line_chars = attach_accents(&cleaned);
+        let (n, bases) = if by_origin { glyph_baselines(&line_chars, l.dir, med) } else { ([0.0, 1.0], vec![None; line_chars.len()]) };
+        for (c, base) in line_chars.iter().zip(bases) {
             let f = fonts.get(c.font as usize);
             // (On a scan the boxes of punctuation and brackets are small and low or high
             // whatever the type: only Latin and Greek letters and digits are raised or lowered.)
             let small = c.size < med * 0.8 && !vertical && !c.c.is_whitespace() && (!scan || (c.c.is_alphanumeric() && !is_cjk(c.c)));
             let cy = (c.bbox.y0 + c.bbox.y1) * 0.5;
+            let (sup, sub) = match base {
+                Some(b) => raised_or_lowered(c, n, b, med),
+                None => (cy < lcy - med * 0.1, cy > lcy + med * 0.1),
+            };
             // (The fonts of an OCR layer carry no weight or slant worth marking up.)
             let style = Style {
                 bold: !scan && (c.bold || f.is_some_and(font_bold)),
                 italic: !scan && f.is_some_and(font_italic),
-                sup: small && cy < lcy - med * 0.1,
-                sub: small && cy > lcy + med * 0.1,
+                sup: small && sup,
+                sub: small && sub,
                 mono: f.is_some_and(|f| f.monospaced),
                 math: false,
             };
@@ -4791,12 +4876,77 @@ mod tests {
     use super::*;
 
     fn rc(c: char, x0: f32, x1: f32) -> crate::rich::RichChar {
-        crate::rich::RichChar { c, bbox: RectF { x0, y0: 0.0, x1, y1: 10.0 }, size: 10.0, font: 0, bold: false, argb: 0 }
+        crate::rich::RichChar { c, bbox: RectF { x0, y0: 0.0, x1, y1: 10.0 }, origin: [x0, 8.0], size: 10.0, font: 0, bold: false, argb: 0 }
     }
 
     fn text(chars: &[crate::rich::RichChar]) -> String {
         use unicode_normalization::UnicodeNormalization;
         fix_accents(&attach_accents(chars).iter().map(|c| c.c).collect::<String>()).nfc().collect()
+    }
+
+    /// A glyph of size `size` at `x`, its origin `drop` below the baseline at y = 8.
+    fn on_line(c: char, x: f32, size: f32, drop: f32) -> crate::rich::RichChar {
+        let y = 8.0 + drop;
+        crate::rich::RichChar { c, bbox: RectF { x0: x, y0: y - size * 0.8, x1: x + size * 0.5, y1: y + size * 0.2 }, origin: [x, y], size, font: 0, bold: false, argb: 0 }
+    }
+
+    /// The glyphs marked raised (^) or lowered (_) by the origin rule.
+    fn scripts(chars: &[crate::rich::RichChar], dir: [f32; 2], med: f32) -> String {
+        let (n, bases) = glyph_baselines(chars, dir, med);
+        chars
+            .iter()
+            .zip(bases)
+            .map(|(c, b)| match b.map(|b| raised_or_lowered(c, n, b, med)) {
+                Some((true, _)) if c.size < med * 0.8 => format!("^{}", c.c),
+                Some((_, true)) if c.size < med * 0.8 => format!("_{}", c.c),
+                _ => c.c.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn superscripts_and_subscripts_by_the_baseline() {
+        // "km2" and "CO2": the digit raised by a third of the size, lowered by a sixth.
+        let v = [on_line('k', 0.0, 10.0, 0.0), on_line('m', 5.0, 10.0, 0.0), on_line('2', 10.0, 7.0, -3.5)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "km^2");
+        let v = [on_line('C', 0.0, 10.0, 0.0), on_line('O', 6.0, 10.0, 0.0), on_line('2', 12.0, 7.0, 1.5)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "CO_2");
+        // Small capitals sit on the baseline: neither (a surname set as "O" + "KU").
+        let v = [on_line('O', 0.0, 10.0, 0.0), on_line('K', 6.0, 7.0, 0.0), on_line('U', 10.0, 7.0, 0.0)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "OKU");
+        // A mass number before its element: measured from the letter after it.
+        let v = [on_line('2', 0.0, 7.0, -3.5), on_line('3', 3.0, 7.0, -3.5), on_line('U', 6.0, 10.0, 0.0)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "^2^3U");
+        // A formula set as one line: the numerator "1.2" sits higher than "A", whose
+        // exponent is raised from "A", not from the numerator.
+        let v = [on_line('1', 0.0, 10.0, -6.0), on_line('2', 5.0, 10.0, -6.0), on_line('A', 10.0, 10.0, 0.0), on_line('3', 16.0, 7.0, -3.5)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "12A^3");
+        // A minus raised at full size does not carry the exponent's baseline.
+        let v = [on_line('1', 0.0, 10.0, 0.0), on_line('0', 5.0, 10.0, 0.0), on_line('−', 10.0, 10.0, -3.5), on_line('3', 15.0, 7.0, -3.5)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "10−^3");
+        // An equation editor set "ε" a little low: its subscript, a little lower
+        // still, is measured from the line's baseline.
+        let v = [on_line('a', 0.0, 10.0, 0.0), on_line('ε', 5.0, 10.0, 0.5), on_line('m', 10.0, 7.0, 0.8), on_line('=', 15.0, 10.0, 0.0), on_line('2', 20.0, 10.0, 0.0)];
+        assert_eq!(scripts(&v, [1.0, 0.0], 10.0), "aε_m=2");
+        // A line turned to run up the page: "below" the line is to the right.
+        let up = |c: char, y: f32, size: f32, right: f32| crate::rich::RichChar { c, bbox: RectF { x0: 100.0 + right - size * 0.8, y0: y - size * 0.5, x1: 100.0 + right + size * 0.2, y1: y }, origin: [100.0 + right, y], size, font: 0, bold: false, argb: 0 };
+        let v = [up('m', 50.0, 10.0, 0.0), up('3', 45.0, 7.0, -3.5), up('a', 40.0, 10.0, 0.0), up('x', 35.0, 7.0, 1.5)];
+        assert_eq!(scripts(&v, [0.0, -1.0], 10.0), "m^3a_x");
+    }
+
+    #[test]
+    fn soft_hyphens_at_line_ends() {
+        let lex = hyphen::Lexicon::default();
+        let join = |a: &str, b: &str| {
+            let mut v = vec![Span { text: a.into(), style: Style::default(), link: None }];
+            assert!(join_hyphenated(&mut v, b, &lex));
+            v[0].text.clone() + b
+        };
+        // A word broken by the typesetter.
+        assert_eq!(join("the geo\u{AD}", "thermal field"), "the geothermal field");
+        assert_eq!(join("the Rift\u{AD}", "Watch network"), "the RiftWatch network");
+        // A page range set with U+00AD.
+        assert_eq!(join("12, 112\u{AD}", "118."), "12, 112-118.");
     }
 
     #[test]

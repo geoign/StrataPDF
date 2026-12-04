@@ -340,7 +340,7 @@ mod tests {
         let chars: Vec<RichChar> = text
             .chars()
             .enumerate()
-            .map(|(i, c)| RichChar { c, bbox: RectF { x0: x0 + w * i as f32, y0, x1: x0 + w * (i + 1) as f32, y1: y0 + 8.0 }, size: 8.0, font: 0, bold: false, argb: 0 })
+            .map(|(i, c)| RichChar { c, bbox: RectF { x0: x0 + w * i as f32, y0, x1: x0 + w * (i + 1) as f32, y1: y0 + 8.0 }, origin: [x0 + w * i as f32, y0 + 6.4], size: 8.0, font: 0, bold: false, argb: 0 })
             .collect();
         RichLine { bbox: RectF { x0, y0, x1, y1: y0 + 8.0 }, vertical: false, dir: [1.0, 0.0], joined: false, chars }
     }
