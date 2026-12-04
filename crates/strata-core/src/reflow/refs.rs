@@ -284,6 +284,15 @@ pub(super) fn entry_end(t: &str) -> u8 {
     }
 }
 
+/// The line stops on an initial after a comma ("Brown, A., & Green, B.", "of the basin,
+/// J."): an author before the year, or the first word of a journal's name.
+fn initial_end(t: &str) -> bool {
+    let mut words = t.split_whitespace().rev();
+    let (Some(last), Some(before)) = (words.next(), words.next()) else { return false };
+    let mut c = last.chars();
+    matches!((c.next(), c.next(), c.next()), (Some(a), Some('.'), None) if a.is_uppercase()) && before.ends_with(',')
+}
+
 /// A heading that opens a reference section ("References", "Literature Cited", "参考文献").
 pub(super) fn is_refs_heading(t: &str) -> bool {
     let t = plain(t);
@@ -299,7 +308,7 @@ pub(super) fn is_refs_heading(t: &str) -> bool {
         let plain_word = !compact.chars().any(|c| ('\u{3040}'..='\u{309F}').contains(&c));
         return plain_word && compact.chars().count() <= 10 && ["文献", "文献一覧", "文献リスト", "文献目録"].iter().any(|e| compact.ends_with(e));
     }
-    const NAMES: [&str; 26] = [
+    const NAMES: [&str; 27] = [
         "references",
         "reference",
         "references cited",
@@ -326,6 +335,8 @@ pub(super) fn is_refs_heading(t: &str) -> bool {
         "riferimenti",
         "references cited in the text",
         "literature references",
+        // (The second list of a Nature-style paper, after its methods.)
+        "methods references",
     ];
     NAMES.contains(&l.to_lowercase().as_str())
 }
@@ -337,6 +348,9 @@ fn section_word(t: &str) -> bool {
     ["acknowledg", "appendix", "appendices", "supplementary", "supporting information", "supplement", "data availability", "author contributions", "funding", "conflict", "competing", "declaration", "figure captions", "figure legends", "tables", "glossary", "abbreviations", "nomenclature", "notes", "謝辞", "付録", "附録", "補遺", "注", "脚注", "索引"]
         .iter()
         .any(|w| l.starts_with(w))
+        // The methods of a Nature-style paper follow its references; by the whole
+        // heading only ("Methods for the visualization of…" opens a title).
+        || ["methods", "method", "online methods", "materials and methods", "material and methods", "methods and materials", "methods summary"].contains(&l)
 }
 
 /// "Manuscript received 14 November 2005", "Revised 20 March 2006", "Accepted ...": the
@@ -1197,6 +1211,10 @@ impl Refs {
         for i in 0..n {
             let l = lead(&col[i].text);
             let e = ended(i);
+            // After a line that stops on an initial ("…, & Green, B." + "(2005). Title",
+            // "…of the basin, J." + "Geophys. Res., 98"), the entry goes on unless authors open
+            // the line (a year in a DOI makes no lead then).
+            let (l, e) = if i > 0 && l != Lead::Strong && initial_end(&col[i - 1].text) { (Lead::No, 0) } else { (l, e) };
             // A line at the entry position that neither opens like an entry nor follows the
             // end of one continues its entry (the extractor's or an OCR page's stray indent);
             // so does the text of a note that follows the list.
@@ -1399,6 +1417,7 @@ mod tests {
         assert!(!is_refs_heading("References to the table are given"));
         assert!(!is_refs_heading("Introduction"));
         assert!(!is_refs_heading("1. Introduction"));
+        assert!(is_refs_heading("Methods references"));
     }
 
     #[test]
@@ -1458,6 +1477,45 @@ mod tests {
         // A column that is all tail.
         let only = [("more of the entry", 58.0, 100.0), ("and its end, 5-6.", 58.0, 110.0)];
         assert_eq!(cut_of(&mut r, &only), "..");
+    }
+
+    #[test]
+    fn initial_at_line_end() {
+        assert!(initial_end("Brown, A., Green, B., & Black, C."));
+        assert!(initial_end("The opening of the basin, J."));
+        assert!(!initial_end("Princeton, N. J."));
+        assert!(!initial_end("Oxford, U.K."));
+        assert!(!initial_end("Volcanol. Geotherm. Res., 55, 225-238."));
+        let mut r = Refs::default();
+        let col = [
+            ("Adams, J., Baker, W., 2001, Title of the paper. Journal 1, 2-3.", 50.0, 100.0),
+            ("Carter, P., 2003, A model of the boundaries of the plates:", 50.0, 110.0),
+            ("Journal of the Earth, v. 4, 1027.", 58.0, 120.0),
+            ("Dixon, P., 2012, A title of the second paper: observations,", 50.0, 130.0),
+            ("processes, and implications: Annual Review, v. 4, 345-373.", 58.0, 140.0),
+            ("Evans, P.S., and Foster, C., 2001, A title of the third paper", 50.0, 150.0),
+            ("in two lines: Science, 292, 2472.", 58.0, 160.0),
+        ];
+        assert_eq!(cut_of(&mut r, &col), "SS.S.S.");
+        // Lines of a hanging list at its edge: the year after the authors, and the
+        // journal after "J.", go on with their entries (the DOI's year is no lead).
+        let col = [
+            ("Brown, A., Green, B., & Black, C.", 50.0, 100.0),
+            ("(2005). Title of the paper. Tectonics, 24.", 50.0, 110.0),
+            ("Cole, S., 2017. Another title. Tectonics 36, 1767-1786.", 50.0, 120.0),
+        ];
+        assert_eq!(cut_of(&mut r, &col), "S.S");
+        let col = [
+            ("White, W., and K. Grey (2005), The opening of the basin, J.", 50.0, 100.0),
+            ("Geophys. Res., 43, 334-378, doi:10.1000/j.jgr.2005.07.020.", 50.0, 110.0),
+            ("Cole, S., 2017. Another title. Tectonics 36, 1767-1786.", 50.0, 120.0),
+        ];
+        assert_eq!(cut_of(&mut r, &col), "S.S");
+        // A heading of the methods after the references ends them; a title does not.
+        assert!(section_word("Methods"));
+        assert!(section_word("Online Methods"));
+        assert!(section_word("4. Materials and Methods"));
+        assert!(!section_word("Methods for the visualization of elevation models"));
     }
 
     #[test]
