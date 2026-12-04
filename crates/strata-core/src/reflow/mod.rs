@@ -2882,22 +2882,21 @@ fn math_fraction(u: &Unit, fonts: &[FontInfo]) -> f32 {
     u.frac(|c| (is_math_char(c.c) || fonts.get(c.font as usize).is_some_and(|f| is_math_font(&f.name))) && c.c != '•')
 }
 
-/// LaTeX from the formula model with runs of spacing commands collapsed to one;
-/// `None` when the model looped on spacing (hundreds of "\qquad" or "~") or wrote
-/// something no formula reads as ([`strata_ocr::formula::garbled`]), where the crop
-/// reads better than the LaTeX.
+/// LaTeX from the formula model with runs of spacing commands collapsed to one (it
+/// pads formulas with dozens of "~"; a run that never ends is cut off at the model's
+/// token limit and rejected there); `None` when the model wrote something no formula
+/// reads as ([`strata_ocr::formula::garbled`]), where the crop reads better.
 fn tidy_latex(l: &str) -> Option<String> {
     const SPACING: [&str; 7] = ["\\qquad", "\\quad", "\\,", "\\;", "\\!", "\\ ", "~"];
     let mut out = String::with_capacity(l.len());
     let mut rest = l;
-    let (mut run, mut longest) = (0usize, 0usize);
+    let mut run = 0usize;
     while !rest.is_empty() {
         if let Some(s) = SPACING.iter().find(|s| rest.starts_with(*s)) {
             if run == 0 {
                 out.push_str(s);
             }
             run += 1;
-            longest = longest.max(run);
             rest = &rest[s.len()..];
         } else if rest.starts_with(' ') {
             out.push(' ');
@@ -2909,7 +2908,7 @@ fn tidy_latex(l: &str) -> Option<String> {
             rest = &rest[c.len_utf8()..];
         }
     }
-    (longest < 8).then(|| out.trim().to_string()).filter(|s| !s.is_empty() && !strata_ocr::formula::garbled(s))
+    Some(out.trim().to_string()).filter(|s| !s.is_empty() && !strata_ocr::formula::garbled(s))
 }
 
 /// Two kana or kanji in a formula's text, or one in a short text: the formula model
@@ -4835,7 +4834,7 @@ mod tests {
     #[test]
     fn formula_latex_rejected() {
         assert_eq!(tidy_latex("a=b\\quad\\quad\\, c").as_deref(), Some("a=b\\quad c"));
-        assert_eq!(tidy_latex(&format!("a=b{}", "~".repeat(8))), None);
+        assert_eq!(tidy_latex(&format!("{}a=b{}c", "~".repeat(40), "~".repeat(60))).as_deref(), Some("~a=b~c"));
         assert_eq!(tidy_latex("\\newcommand{\\de}{\\delta}x=\\de"), None);
         assert_eq!(tidy_latex("x_{\\mathrm{~\\dot{~}\\dot{~}\\dot{~}2}}"), None);
         assert_eq!(tidy_latex("\\mathrm{Re}=\\rho uD/\\eta").as_deref(), Some("\\mathrm{Re}=\\rho uD/\\eta"));
