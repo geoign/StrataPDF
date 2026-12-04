@@ -97,6 +97,38 @@ impl Pix2TextMfr {
         }
         String::from_utf8_lossy(&bytes).trim().to_string()
     }
+
+    /// The decoder is stuck in a loop ("\mathrm{~}\mathrm{~}…", "{{}}&{{}}\\…"):
+    /// see [`repeated_tail`] and [`loop_block`].
+    fn looping(&self, ids: &[i64]) -> bool {
+        repeated_tail(ids).is_some_and(|b| loop_block(b, |t| self.decode(t)))
+    }
+}
+
+/// Whether a block of tokens repeated at the end of the output is a loop. A block that
+/// writes a digit is not (a long row of zeros in a matrix), nor is spacing, read from
+/// any of its tokens (the block found may start inside "\quad"): the model pads a
+/// formula with dozens of "~" or "\quad" to set its number at the margin, and ends it
+/// (spacing without end stops at `MAX_TOKENS`).
+fn loop_block(block: &[i64], decode: impl Fn(&[i64]) -> String) -> bool {
+    (0..block.len()).all(|r| {
+        let s = decode(&[&block[r..], &block[..r]].concat());
+        !s.contains(|c: char| c.is_ascii_digit()) && (s.contains(['{', '}']) || !blank(&s))
+    })
+}
+
+const LOOP_BLOCK: usize = 12;
+const LOOP_REPEATS: usize = 8;
+
+/// The block of up to `LOOP_BLOCK` tokens that the last tokens repeat `LOOP_REPEATS`
+/// times over, if any.
+fn repeated_tail(ids: &[i64]) -> Option<&[i64]> {
+    (1..=LOOP_BLOCK).find_map(|p| {
+        let n = p * LOOP_REPEATS;
+        let tail = ids.get(ids.len().checked_sub(n)?..)?;
+        let block = &tail[n - p..];
+        tail.chunks(p).all(|c| c == block).then_some(block)
+    })
 }
 
 impl FormulaEngine for Pix2TextMfr {
@@ -115,6 +147,7 @@ impl FormulaEngine for Pix2TextMfr {
         };
         let mut ids: Vec<i64> = vec![BOS];
         let mut dec = self.decoder.lock();
+        let mut finished = false;
         for _ in 0..MAX_TOKENS {
             let input = Array2::<i64>::from_shape_vec((1, ids.len()), ids.clone()).unwrap();
             let out = dec.run(ort::inputs!["input_ids" => Tensor::from_array(input)?, "encoder_hidden_states" => Tensor::from_array(hidden.clone())?])?;
@@ -124,9 +157,19 @@ impl FormulaEngine for Pix2TextMfr {
             let last: Vec<f32> = logits.iter().skip((steps - 1) * vocab).take(vocab).copied().collect();
             let next = last.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0 as i64;
             if next == EOS {
+                finished = true;
                 break;
             }
             ids.push(next);
+            // (Stopping here also saves the rest of the decoding, the slowest part.)
+            if self.looping(&ids[1..]) {
+                return Err(OcrError::Inference("formula model repeats itself".into()));
+            }
+        }
+        // Without the end token the LaTeX is cut off: a loop with small variations
+        // ("Q=0.810,~Q=0.810,~…"), never a whole formula.
+        if !finished {
+            return Err(OcrError::Inference(format!("formula model did not finish within {MAX_TOKENS} tokens")));
         }
         Ok(tidy_latex(&self.decode(&ids[1..])))
     }
@@ -197,6 +240,65 @@ pub fn split_equation_number(latex: &str) -> (String, Option<String>) {
     (latex.to_string(), None)
 }
 
+/// LaTeX that cannot be a reading of a formula image, where the image is better:
+/// macro definitions ("\newcommand{\de}{\delta}…"; an image never shows one), or
+/// commands applied to nothing ("\dot{~}\dot{~}\dot{~}", "\mathrm{~}\mathrm{~}…": the
+/// leftovers of a loop). Loops the decoder ends by itself are caught here; see also
+/// `Pix2TextMfr::looping`.
+pub fn garbled(latex: &str) -> bool {
+    const DEFINITIONS: [&str; 5] = ["newcommand", "renewcommand", "providecommand", "def", "let"];
+    let mut empty = 0;
+    let mut rest = latex;
+    while let Some(i) = rest.find('\\') {
+        rest = &rest[i + 1..];
+        let name_len = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+        if name_len == 0 {
+            // "\\", "\{", "\,": skip the escaped character.
+            rest = rest.get(rest.chars().next().map_or(0, char::len_utf8)..).unwrap_or("");
+            continue;
+        }
+        let name = &rest[..name_len];
+        if DEFINITIONS.contains(&name) {
+            return true;
+        }
+        rest = &rest[name_len..];
+        if let Some(arg) = rest.trim_start().strip_prefix('{')
+            && let Some(group) = group_body(arg)
+            && blank(group)
+        {
+            empty += 1;
+        }
+    }
+    empty >= 3
+}
+
+/// The text of a brace group up to its closing brace (`s` starts after the opening one).
+fn group_body(s: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' if depth == 0 => return Some(&s[..i]),
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Nothing but braces and spacing ("{~}", "{{\,}}").
+fn blank(s: &str) -> bool {
+    let mut rest = s.trim_start_matches(|c: char| c == '{' || c == '}' || c == '~' || c.is_whitespace());
+    while !rest.is_empty() {
+        let Some(r) = ["\\qquad", "\\quad", "\\,", "\\;", "\\:", "\\!", "\\ "].iter().find_map(|sp| rest.strip_prefix(sp)) else { return false };
+        rest = r.trim_start_matches(|c: char| c == '{' || c == '}' || c == '~' || c.is_whitespace());
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +318,62 @@ mod tests {
         assert_eq!(split_equation_number("f(x)").1, None);
         let (b, n) = split_equation_number("V\\space\\space\\quad\\quad\\mathrm{(1)}");
         assert_eq!((b.as_str(), n.as_deref()), ("V", Some("1")));
+    }
+
+    #[test]
+    fn finds_repeated_tails() {
+        // A block of 4 tokens 8 times over.
+        let mut ids = vec![5, 6, 7];
+        for _ in 0..8 {
+            ids.extend([10, 11, 12, 13]);
+        }
+        assert_eq!(repeated_tail(&ids), Some(&[10, 11, 12, 13][..]));
+        // 7 times is not yet a loop.
+        assert_eq!(repeated_tail(&ids[4..]), None);
+        // One token 8 times.
+        assert_eq!(repeated_tail(&[1, 9, 9, 9, 9, 9, 9, 9, 9]), Some(&[9][..]));
+        // Repeats with variations, and short outputs.
+        assert_eq!(repeated_tail(&[1, 2, 1, 2, 1, 3, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2]), None);
+        assert_eq!(repeated_tail(&[1, 2]), None);
+        // Blocks longer than 12 tokens are not looked for.
+        let long: Vec<i64> = (0..8).flat_map(|_| 0..13).collect();
+        assert_eq!(repeated_tail(&long), None);
+        // What the repeated block writes (a made-up vocabulary).
+        let vocab = ["\\mathrm", "{~}", "{{}}", "&", "\\swarrow", "0", "~", "\\", "quad", "\\,"];
+        let decode = |t: &[i64]| t.iter().map(|&i| vocab[i as usize]).collect::<String>();
+        assert!(loop_block(&[0, 1], decode));
+        assert!(loop_block(&[2, 3], decode));
+        assert!(loop_block(&[4], decode));
+        assert!(!loop_block(&[5, 3], decode));
+        assert!(!loop_block(&[6], decode));
+        assert!(!loop_block(&[9, 6], decode));
+        // "\quad" found from its second token: "quad\".
+        assert!(!loop_block(&[8, 7], decode));
+    }
+
+    #[test]
+    fn detects_garbled_latex() {
+        // Macro definitions.
+        assert!(garbled("\\newcommand{\\de}{\\delta}\\newcommand{\\De}{\\Delta}"));
+        assert!(garbled("\\renewcommand{\\arraystretch}{1.5}x"));
+        assert!(garbled("\\def\\a{b}"));
+        // Commands applied to nothing, three times or more.
+        assert!(garbled("\\dot{x}_{\\mathrm{~\\dot{~}\\dot{~}\\dot{~}2}}"));
+        assert!(garbled("x+y~}\\mathrm{~}\\mathrm{~}\\mathrm{ ~ }"));
+        assert!(garbled("\\underline{{~}}\\underline{{\\,}}\\mathrm{\\quad}"));
+        // Legitimate formulas.
+        for ok in [
+            "\\mathrm{Re}=\\frac{\\rho uD}{\\eta}",
+            "T_{\\mathrm{\\tiny~core}}-T_{\\mathrm{\\tiny~surf}}",
+            "2\\mathrm{Fe}^{2+}+0.5\\mathrm{O}_{2}\\longleftrightarrow\\mathrm{2Fe}(\\mathrm{OH})_{3}",
+            "\\left(\\begin{matrix}0&0&0&0\\\\0&0&0&0\\\\0&0&0&0\\end{matrix}\\right)",
+            "\\begin{array}{lll}{{F=ma}}&{{}}&{{}}\\\\{{}}&{{}}&{{}}\\end{array}",
+            "a\\,\\mathrm{m~s^{-1}}\\quad(\\mathrm{point~source})",
+            "\\frac{}{x}+\\hfill{}y",
+            "\\left.\\begin{cases}x&\\text{if }x>0\\\\0&\\text{otherwise}\\end{cases}\\right.",
+            "\\letter",
+        ] {
+            assert!(!garbled(ok), "{ok}");
+        }
     }
 }

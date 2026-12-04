@@ -2883,8 +2883,9 @@ fn math_fraction(u: &Unit, fonts: &[FontInfo]) -> f32 {
 }
 
 /// LaTeX from the formula model with runs of spacing commands collapsed to one;
-/// `None` when the model looped on spacing (hundreds of "\qquad" or "~"), where
-/// the crop reads better than the LaTeX.
+/// `None` when the model looped on spacing (hundreds of "\qquad" or "~") or wrote
+/// something no formula reads as ([`strata_ocr::formula::garbled`]), where the crop
+/// reads better than the LaTeX.
 fn tidy_latex(l: &str) -> Option<String> {
     const SPACING: [&str; 7] = ["\\qquad", "\\quad", "\\,", "\\;", "\\!", "\\ ", "~"];
     let mut out = String::with_capacity(l.len());
@@ -2908,7 +2909,52 @@ fn tidy_latex(l: &str) -> Option<String> {
             rest = &rest[c.len_utf8()..];
         }
     }
-    (longest < 8).then(|| out.trim().to_string()).filter(|s| !s.is_empty())
+    (longest < 8).then(|| out.trim().to_string()).filter(|s| !s.is_empty() && !strata_ocr::formula::garbled(s))
+}
+
+/// Two kana or kanji in a formula's text, or one in a short text: the formula model
+/// reads no Japanese ("ヨ" comes out as "\Xi", "位置" as a matrix of "\sharp"), so the
+/// crop reads better. (Kanji that OCR puts for math signs, "一" for a minus, and the
+/// middle dot used as a product, do not count.)
+fn japanese_formula_text(text: &str) -> bool {
+    let (mut n, mut ja) = (0usize, 0usize);
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        n += 1;
+        ja += (matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}') && !"一二三十口工卜丶".contains(c)) as usize;
+    }
+    ja >= 2 || (ja == 1 && n <= 5)
+}
+
+/// Words of prose from other lines inside a formula's box: the crop of a unit whose
+/// box spans lines of text it does not hold (formula pieces far apart, or inline
+/// math gathered from a paragraph). The formula model reads that text into
+/// "\mathrm{…}" or invents some. A word is three or more lowercase letters in a
+/// text font, not smaller than the formula's own characters (subscripts set apart,
+/// "T" with "core", are not prose), whose centres lie in the box.
+fn prose_in_box(u: &Unit, page: &RichPage) -> usize {
+    let own: std::collections::HashSet<(char, u32, u32)> = u.lines.iter().flat_map(|l| &l.chars).map(|c| (c.c, c.bbox.x0.to_bits(), c.bbox.y0.to_bits())).collect();
+    let size = u.size() * 0.8;
+    let inside = |c: &crate::rich::RichChar| {
+        let (x, y) = ((c.bbox.x0 + c.bbox.x1) / 2.0, (c.bbox.y0 + c.bbox.y1) / 2.0);
+        c.size >= size && x >= u.bbox.x0 && x <= u.bbox.x1 && y >= u.bbox.y0 && y <= u.bbox.y1 && !own.contains(&(c.c, c.bbox.x0.to_bits(), c.bbox.y0.to_bits()))
+    };
+    let mut words = 0;
+    for b in &page.blocks {
+        let RichBlock::Text { lines, .. } = b else { continue };
+        for l in lines {
+            let mut run = 0;
+            for c in &l.chars {
+                if c.c.is_ascii_lowercase() && inside(c) && !page.fonts.get(c.font as usize).is_some_and(|f| is_math_font(&f.name)) {
+                    run += 1;
+                } else {
+                    words += (run >= 3) as usize;
+                    run = 0;
+                }
+            }
+            words += (run >= 3) as usize;
+        }
+    }
+    words
 }
 
 /// The rows of a table from the lines of its units: lines at one height form a row,
@@ -3870,7 +3916,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             if !vertical && display_math && u.lines.len() <= 8 && u.chars() >= 3 {
                 if let Some(img) = crop(u.bbox, opts.formula_scale, &mut doc) {
                     let (latex, number) = match &opts.formula {
-                        Some(f) => {
+                        // Text the formula model cannot read is left as the crop.
+                        Some(f) if !japanese_formula_text(&text) && prose_in_box(u, &p.rich) < 3 => {
                             let png = &doc.images[img].png;
                             match image::load_from_memory(png).map(|i| i.to_rgb8()).ok().and_then(|i| f.to_latex(&i).ok()) {
                                 Some(l) if !l.is_empty() => {
@@ -3880,7 +3927,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                                 _ => (None, None),
                             }
                         }
-                        None => (None, None),
+                        _ => (None, None),
                     };
                     doc.nodes.push(Node::Formula { image: img, text: text.clone(), latex, number });
                 }
@@ -4783,5 +4830,53 @@ mod tests {
         assert!(!continues("It ended.", "then"));
         assert!(continues("これは段落の途中で", "続く文章です。"));
         assert!(!continues("終わり。", "次"));
+    }
+
+    #[test]
+    fn formula_latex_rejected() {
+        assert_eq!(tidy_latex("a=b\\quad\\quad\\, c").as_deref(), Some("a=b\\quad c"));
+        assert_eq!(tidy_latex(&format!("a=b{}", "~".repeat(8))), None);
+        assert_eq!(tidy_latex("\\newcommand{\\de}{\\delta}x=\\de"), None);
+        assert_eq!(tidy_latex("x_{\\mathrm{~\\dot{~}\\dot{~}\\dot{~}2}}"), None);
+        assert_eq!(tidy_latex("\\mathrm{Re}=\\rho uD/\\eta").as_deref(), Some("\\mathrm{Re}=\\rho uD/\\eta"));
+    }
+
+    #[test]
+    fn japanese_in_formula_text() {
+        assert!(japanese_formula_text("［位 置］32°53′N, 131°0′E"));
+        assert!(japanese_formula_text("ヨ ζ Q"));
+        assert!(japanese_formula_text("く ‘ ←"));
+        // OCR's kanji for math signs, the middle dot for a product, one stray kanji in a long text.
+        assert!(!japanese_formula_text("x 二 a 一 b"));
+        assert!(!japanese_formula_text("a・b ＝ c"));
+        assert!(!japanese_formula_text("[Ol/(Ol+Qz+Pl)] 匸 x"));
+        assert!(!japanese_formula_text("휕M 휕t + 휕 휕x"));
+    }
+
+    #[test]
+    fn prose_inside_a_formula_box() {
+        let font = |name: &str| FontInfo { name: name.into(), bold: false, italic: false, monospaced: false, serif: true };
+        let line = |s: &str, x: f32, y: f32, size: f32, font: u16| {
+            let chars: Vec<_> = s.chars().enumerate().map(|(i, c)| crate::rich::RichChar { bbox: RectF { x0: x + i as f32 * 5.0, y0: y, x1: x + i as f32 * 5.0 + 5.0, y1: y + size }, size, font, ..rc(c, 0.0, 0.0) }).collect();
+            RichLine { bbox: RectF { x0: x, y0: y, x1: x + s.chars().count() as f32 * 5.0, y1: y + size }, vertical: false, dir: [1.0, 0.0], joined: false, chars }
+        };
+        // A formula in two pieces far apart: its box takes in two lines of prose.
+        let top = line("a+b", 100.0, 0.0, 10.0, 1);
+        let bottom = line("c=d", 100.0, 60.0, 10.0, 1);
+        let unit = Unit { kind: UnitKind::Text, bbox: RectF { x0: 100.0, y0: 0.0, x1: 160.0, y1: 70.0 }, lines: vec![top.clone(), bottom.clone()], class: None, group: None, refs: refs::Ref::No };
+        let prose = [line("we compared the results of the", 40.0, 20.0, 10.0, 0), line("models with the data", 40.0, 40.0, 10.0, 0)];
+        let page = |extra: Vec<RichLine>| RichPage {
+            width: 600.0,
+            height: 800.0,
+            blocks: vec![RichBlock::Text { bbox: unit.bbox, lines: [vec![top.clone(), bottom.clone()], extra].concat() }],
+            fonts: vec![font("Times-Roman"), font("CMMI10")],
+            outlined: false,
+        };
+        assert!(prose_in_box(&unit, &page(prose.to_vec())) >= 3);
+        // Nothing but the formula's own lines.
+        assert_eq!(prose_in_box(&unit, &page(Vec::new())), 0);
+        // Subscripts set apart in a smaller size, and letters in a math font, are no prose.
+        let subs = vec![line("core", 105.0, 8.0, 6.0, 0), line("surf", 125.0, 8.0, 6.0, 0), line("cond", 145.0, 8.0, 6.0, 0), line("max", 105.0, 30.0, 10.0, 1)];
+        assert_eq!(prose_in_box(&unit, &page(subs)), 0);
     }
 }
