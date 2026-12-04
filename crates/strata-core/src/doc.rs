@@ -326,6 +326,7 @@ pub(crate) enum RunError {
 impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            RunError::TimedOut(d) if d.as_secs() == 0 => write!(f, "stopped after {} ms", d.as_millis()),
             RunError::TimedOut(d) => write!(f, "stopped after {:.0} s", d.as_secs_f32()),
             RunError::Failed(e) => f.write_str(e),
         }
@@ -1011,6 +1012,8 @@ mod page_run_tests {
         assert_eq!(time_limit(Some("-1")), None);
         assert_eq!(time_limit(Some("inf")), None);
         assert_eq!(time_limit(Some("soon")), Some(Duration::from_secs(30)), "a value that is no number is ignored");
+        assert_eq!(RunError::TimedOut(Duration::from_secs(30)).to_string(), "stopped after 30 s");
+        assert_eq!(RunError::TimedOut(Duration::from_millis(50)).to_string(), "stopped after 50 ms");
     }
 
     /// A one-page PDF whose content stream draws `strokes` lines, and whose page has a
