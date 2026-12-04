@@ -2072,20 +2072,9 @@ fn heading_number(t: &str) -> Option<u8> {
             return Some(2);
         }
     }
-    // "2-1地形", "2-1. 琉球列島に…": subsections numbered with a hyphen (not "3-4日後").
-    {
-        let a: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let r = &t[a.len()..];
-        if (1..=2).contains(&a.len())
-            && let Some(r) = r.strip_prefix(['-', '－'])
-        {
-            let b: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
-            let rest = r[b.len()..].trim_start_matches(['.', '．']).trim_start();
-            let quantity = rest.starts_with(['万', '億', '千', '百', '倍', '年', '月', '日', '時', '分', '秒', '度', '個', '回', '割', '名', '人', '本', '枚', '点', '号', '巻', '頁', '％', '℃', '週', 'カ', 'ヶ']);
-            if (1..=2).contains(&b.len()) && !quantity && japanese_title(rest) {
-                return Some(2);
-            }
-        }
+    // "2-1地形", "2-1. 琉球列島に…", "3・2 試料…": subsections of Japanese papers.
+    if let Some(d) = japanese_section_number(t) {
+        return Some(d);
     }
     // "a.海嶺中軸部の…", "b) 緑海…": lettered subsections of Japanese papers.
     let mut it = t.chars();
@@ -2109,6 +2098,43 @@ fn heading_number(t: &str) -> Option<u8> {
         }
     }
     None
+}
+
+/// The depth of a subsection number of a Japanese paper, the levels apart by a hyphen
+/// or a middle dot ("2-1地形", "2-1. 琉球列島に…", "3・2 試料の採取", "2-1-3 …") or by
+/// a stop and a space ("3. 2　観測の方法"), before a Japanese title; not a quantity
+/// ("3-4日後", "1・2年").
+fn japanese_section_number(t: &str) -> Option<u8> {
+    let t = t.trim_start();
+    let a = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if !(1..=2).contains(&a) {
+        return None;
+    }
+    let mut r = &t[a..];
+    let mut depth = 1u8;
+    let mut hyphens = true;
+    while depth < 3 {
+        let Some(next) = r.strip_prefix(['-', '－', '・', '･']).or_else(|| if depth == 1 { r.strip_prefix(". ") } else { None }) else { break };
+        let b = next.chars().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=2).contains(&b) {
+            break;
+        }
+        hyphens &= r.starts_with(['-', '－']);
+        depth += 1;
+        r = &next[b..];
+    }
+    let rest = r.trim_start_matches(['.', '．']).trim_start();
+    let quantity = rest.starts_with(['万', '億', '千', '百', '倍', '年', '月', '日', '時', '分', '秒', '度', '個', '回', '割', '名', '人', '本', '枚', '点', '号', '巻', '頁', '％', '℃', '週', 'カ', 'ヶ']);
+    // (After a middle dot or a spaced stop, not a word in hiragana: "3. 2つの試料".)
+    let kana = rest.starts_with(|c: char| ('\u{3041}'..='\u{3096}').contains(&c));
+    (depth >= 2 && !quantity && japanese_title(rest) && (hyphens || !kana)).then_some(depth)
+}
+
+/// Japanese text that ends a sentence with a full stop ("…と考えられる．"): no
+/// heading, unless numbered.
+fn japanese_sentence_end(t: &str) -> bool {
+    let t = t.trim();
+    t.ends_with(['。', '．']) && t.chars().filter(|&c| is_cjk(c)).count() >= 4 && heading_number(t).is_none()
 }
 
 /// Text set letter by letter: four or more tokens, nearly all single letters.
@@ -2290,7 +2316,7 @@ fn dates_line(t: &str) -> bool {
 fn is_references_heading(t: &str) -> bool {
     let l = t.trim().trim_end_matches([':', '.']).to_lowercase();
     let l = l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
-    ["references", "reference", "bibliography", "literature cited", "references cited", "cited literature", "works cited", "参考文献", "引用文献", "文献", "references and notes"].contains(&l)
+    ["references", "reference", "bibliography", "literature cited", "references cited", "cited literature", "works cited", "参考文献", "引用文献", "文献", "references and notes", "methods references"].contains(&l)
 }
 
 /// Publisher boilerplate that is not part of the text: copyright and licence
@@ -2675,7 +2701,48 @@ fn spans_text(spans: &[Span]) -> String {
 
 fn ends_sentence(t: &str) -> bool {
     let t = t.trim_end();
-    t.ends_with(['.', '!', '?', ':', '。', '．', '！', '？', '」', '』', '）', ')']) || t.is_empty()
+    (t.ends_with(['.', '!', '?', ':', '。', '．', '！', '？', '」', '』', '）', ')']) || t.is_empty()) && abbreviation_end(t) != Some(Abbrev::Word)
+}
+
+/// An abbreviation whose stop ends a text (see [`abbreviation_end`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Abbrev {
+    /// "e.g.", "i.e.", "cf.": words follow; a sentence never ends with one.
+    Word,
+    /// "Fig.", "Eq.", "No.": a number follows (a word after it belongs elsewhere:
+    /// "…(Fig." + "shows that" is text out of order).
+    Number,
+    /// "et al.", an initial ("J.", "T.K."): a sentence can end with one as well as
+    /// go on with "(2017)" or a lowercase word.
+    Name,
+}
+
+/// The stop at the end of the text closes an abbreviation, and which kind.
+fn abbreviation_end(t: &str) -> Option<Abbrev> {
+    let t = t.trim_end();
+    if !t.ends_with('.') {
+        return None;
+    }
+    // ("e. g." and "i. e." set with a space.)
+    if t.ends_with(" e. g.") || t.ends_with(" i. e.") || t.ends_with("(e. g.") || t.ends_with("(i. e.") {
+        return Some(Abbrev::Word);
+    }
+    let last = t.rsplit(char::is_whitespace).next().unwrap_or("").trim_start_matches(['(', '[', '“', '"', '‘', '\'']);
+    const WORD: [&str; 11] = ["e.g.", "i.e.", "cf.", "Cf.", "viz.", "vs.", "ca.", "approx.", "Dr.", "Prof.", "Mt."];
+    const NUMBER: [&str; 18] = ["Fig.", "Figs.", "fig.", "figs.", "Eq.", "Eqs.", "eq.", "eqs.", "Eqn.", "Eqns.", "Ref.", "Refs.", "Sect.", "Sec.", "Tab.", "Chap.", "No.", "Nos."];
+    if last == "al." {
+        return t.trim_end_matches("al.").trim_end().ends_with("et").then_some(Abbrev::Name);
+    }
+    if WORD.contains(&last) {
+        return Some(Abbrev::Word);
+    }
+    if NUMBER.contains(&last) {
+        return Some(Abbrev::Number);
+    }
+    // Initials: one to three capitals, each with its stop.
+    let letters: Vec<char> = last.chars().filter(|c| *c != '.').collect();
+    let initial = (1..=3).contains(&letters.len()) && letters.iter().all(|c| c.is_uppercase()) && last.chars().filter(|&c| c == '.').count() == letters.len() && !last.starts_with('.');
+    initial.then_some(Abbrev::Name)
 }
 
 #[cfg(test)]
@@ -2703,16 +2770,18 @@ fn continues_strongly(prev: &str, next: &str) -> bool {
     let Some(first) = next.trim_start().chars().next() else { return false };
     // A closing bracket ends a citation or a figure reference as often as a
     // sentence ("… (figs. 3A, 3B)" + "reveals that …"): the next word decides.
-    let bracket = prev.trim_end().ends_with(')');
+    // So does "et al." or an initial ("… a later stage, e.g." is never an end).
+    let bracket = prev.trim_end().ends_with(')') || matches!(abbreviation_end(prev), Some(Abbrev::Word | Abbrev::Name));
     (!ends_sentence(prev) || bracket) && !next.starts_with(['\u{3000}', ' ']) && (first.is_lowercase() || matches!(first, ',' | ';'))
 }
 
 /// `next` may carry on `prev`: it starts with a CJK character, a digit or an
 /// opening bracket, as the next sentence of a note or a list can too; the
-/// layout has to confirm it.
+/// layout has to confirm it. ("Smith et al." + "(2017) showed…": the year
+/// carries on the citation; so does "3B" after "Fig.".)
 fn continues_weakly(prev: &str, next: &str) -> bool {
     let Some(first) = next.trim_start().chars().next() else { return false };
-    !ends_sentence(prev) && !next.starts_with(['\u{3000}', ' ']) && (is_cjk(first) || first.is_ascii_digit() || matches!(first, '(' | '[' | '、'))
+    (!ends_sentence(prev) || abbreviation_end(prev).is_some()) && !next.starts_with(['\u{3000}', ' ']) && (is_cjk(first) || first.is_ascii_digit() || matches!(first, '(' | '[' | '、'))
 }
 
 /// Whether a text unit starts or ends its column: no other text of the same
@@ -2756,6 +2825,65 @@ fn column_edges(units: &[Unit], i: usize) -> (bool, bool) {
     let top = above == f32::NEG_INFINITY || figure_between(above, u.bbox.y0);
     let bottom = below == f32::INFINITY || figure_between(u.bbox.y1, below);
     (top, bottom)
+}
+
+/// A line set apart from another as a heading is from its text: in a font (by name,
+/// without the tag of a subset, "ABCDEF+Times-Bold") that the other line does not use
+/// for any character, or all in bold while the other is not.
+fn line_apart(head: &RichLine, other: &RichLine, fonts: &[FontInfo]) -> bool {
+    let ink = |l: &RichLine| l.chars.iter().filter(|c| !c.c.is_whitespace()).copied().collect::<Vec<_>>();
+    let name = |c: &crate::rich::RichChar| fonts.get(c.font as usize).map_or("", |f| f.name.rsplit('+').next().unwrap_or(""));
+    let bold = |ink: &[crate::rich::RichChar]| !ink.is_empty() && ink.iter().all(|c| c.bold || fonts.get(c.font as usize).is_some_and(font_bold));
+    let (h, o) = (ink(head), ink(other));
+    // The font that carries most of the line.
+    let main = h.iter().map(name).max_by_key(|f| h.iter().filter(|c| name(c) == *f).count());
+    main.is_some_and(|f| !o.iter().any(|c| name(c) == f)) || (bold(&h) && !bold(&o))
+}
+
+/// The line of a text unit, below its first, that is a numbered heading run into the
+/// block: short, with section numbering, after a line that ends a sentence, and set
+/// apart from that line, as from the line after it, if any.
+fn closing_heading_line(u: &Unit, fonts: &[FontInfo], body: f32) -> Option<usize> {
+    let apart = |head: &RichLine, other: &RichLine| line_apart(head, other, fonts);
+    if matches!(u.class, Some(strata_ocr::layout::TABLE | PICTURE | CAPTION | FOOTNOTE | PAGE_HEADER | PAGE_FOOTER)) {
+        return None;
+    }
+    (1..u.lines.len()).find(|&k| {
+        let l = &u.lines[k];
+        let t = l.text();
+        let t = t.trim();
+        !l.vertical
+            && l.bbox.x1 < u.bbox.x1 - body * 3.0
+            && t.chars().count() <= 60
+            && !t.ends_with(['。', '．', ',', '，', '、', ';', '.'])
+            && heading_number(t).is_some()
+            && ends_sentence(&u.lines[k - 1].text())
+            && apart(l, &u.lines[k - 1])
+            && u.lines.get(k + 1).is_none_or(|n| apart(l, n))
+    })
+}
+
+/// Whether the first line of a text unit is indented, as a paragraph opens: against
+/// the unit's other lines, or, in a unit of one line, against where the lines of the
+/// column's other paragraphs on the page most often start.
+fn first_line_indented(units: &[Unit], i: usize, body: f32) -> bool {
+    let u = &units[i];
+    let Some(first) = u.lines.first() else { return false };
+    if u.lines.len() >= 2 {
+        return first.bbox.x0 - u.bbox.x0 > body * 0.6;
+    }
+    let x = first.bbox.x0;
+    let size = u.size();
+    // Paragraphs of the column: in the same type, starting at most a few ems left of
+    // the line and reaching well right of it.
+    let starts: Vec<f32> = units
+        .iter()
+        .enumerate()
+        .filter(|(j, o)| *j != i && o.kind == UnitKind::Text && o.lines.len() >= 2 && (o.size() - size).abs() <= size * 0.1 && o.bbox.x0 <= x + body * 0.3 && o.bbox.x0 >= x - body * 4.0 && o.bbox.x1 > x + body * 4.0)
+        .flat_map(|(_, o)| o.lines.iter().map(|l| l.bbox.x0))
+        .collect();
+    let edge = starts.iter().copied().max_by_key(|&s| starts.iter().filter(|&&t| (t - s).abs() < body * 0.3).count());
+    edge.is_some_and(|e| x - e > body * 0.6 && x - e < body * 4.0)
 }
 
 /// A note (footnote, affiliation, correspondence) rather than running text:
@@ -3366,7 +3494,9 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     let first = &u.lines[0];
                     let ft = first.text();
                     let ft = ft.trim();
-                    let short = first.bbox.x1 < u.bbox.x1 - body * 3.0;
+                    // (Or a full line of a Japanese paper set apart from the text under it:
+                    // "4）試料の分析" in bold over its paragraph.)
+                    let short = first.bbox.x1 < u.bbox.x1 - body * 3.0 || (ft.chars().any(is_cjk) && line_apart(first, &u.lines[1], &p.rich.fonts));
                     if !(short && ft.chars().count() <= 60 && heading_number(ft).is_some() && !ft.ends_with(['。', ',', '、', ';', '.'])) {
                         break;
                     }
@@ -3377,8 +3507,30 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     let bbox = rest.iter().skip(1).fold(rest[0].bbox, |a, l| a.union(&l.bbox));
                     u = Unit { kind: UnitKind::Text, bbox, lines: rest, class: u.class, group: u.group, refs: refs::Ref::No };
                 }
-                out.push(u);
-                forced_heading.push(false);
+                // One further down the block, after a line that ends a sentence, in other
+                // fonts than that line ("…を検討する．" + "3-2 試料の分析"): the
+                // layout model can put a heading in the region of the paragraph above it.
+                loop {
+                    let k = if u.kind == UnitKind::Text && u.refs == refs::Ref::No { closing_heading_line(&u, &p.rich.fonts, body) } else { None };
+                    let Some(k) = k else {
+                        out.push(u);
+                        forced_heading.push(false);
+                        break;
+                    };
+                    let mut head = u.lines.split_off(k);
+                    let tail = head.split_off(1);
+                    let bbox = u.lines.iter().skip(1).fold(u.lines[0].bbox, |a, l| a.union(&l.bbox));
+                    let (class, group) = (u.class, u.group);
+                    out.push(Unit { kind: UnitKind::Text, bbox, lines: u.lines, class, group, refs: refs::Ref::No });
+                    forced_heading.push(false);
+                    out.push(Unit { kind: UnitKind::Text, bbox: head[0].bbox, lines: head, class, group, refs: refs::Ref::No });
+                    forced_heading.push(true);
+                    if tail.is_empty() {
+                        break;
+                    }
+                    let bbox = tail.iter().skip(1).fold(tail[0].bbox, |a, l| a.union(&l.bbox));
+                    u = Unit { kind: UnitKind::Text, bbox, lines: tail, class, group, refs: refs::Ref::No };
+                }
             }
             ordered = out;
         } else {
@@ -3987,6 +4139,12 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     level = None;
                 }
             }
+            // On any page, the end of a Japanese paragraph carried over to the top of a
+            // column ("…と考えられる．"), which the layout model can take for a heading:
+            // a Japanese heading does not end with a full stop.
+            if !p.scan && !vertical && level.is_some() && Some(i) != page_title && japanese_sentence_end(&text) {
+                level = None;
+            }
             // A column of vertical text running down most of the text area is running
             // text, whatever size an OCR estimated for it: headings are short columns.
             // Nor is a column of more than 30 characters, or one that ends a sentence or
@@ -4065,6 +4223,14 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                 // "3.1.3 NW Palawan–Mindoro…": numbering of two levels or more marks a
                 // section heading even in the body's type (lists are numbered 1, 2, 3).
                 level = numbered_heading_depth(&text).map(|d| (d + 1).min(6));
+            } else if level.is_none()
+                && u.lines.len() == 1
+                && text.chars().count() <= 60
+                && !text.trim_end().ends_with(['。', '．', '、', '，', '.', ',', ';', ':'])
+                && let Some(d) = japanese_section_number(&text)
+            {
+                // So does that of a Japanese paper: "3・2 試料の採取", "2-1 地形".
+                level = Some((d + 1).min(6));
             }
             // Notes and identifiers are no headings: "Received: …", "Editorial
             // responsibility: …", a DOI.
@@ -4171,7 +4337,9 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     && ix + 1 == doc.nodes.len()
                     && pg == p.page
                     && (size - hsize).abs() <= hsize * size_tolerance
-                    && numbered.is_none()
+                    // (A line with a number of its own starts the next heading: "3-1 …"
+                    // under "3．…".)
+                    && heading_number(&text).is_none()
                     // (On a scan, where boxes and sizes are rough, only a heading that ran
                     // to the right edge of its column, or a line that cannot start one
                     // (in hiragana): not a subheading right under its section's heading.)
@@ -4301,7 +4469,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                             // of the next one, even with a capital. Only body text continues
                             // a paragraph: figure labels near a column top are short.
                             let cut = last_para.as_ref().is_some_and(|l| Some(l.node) == prev && l.cut_at_edge);
-                            let first_indented = u.lines.first().is_some_and(|l| l.bbox.x0 - u.bbox.x0 > body * 0.6);
+                            let first_indented = first_line_indented(&ordered, i, body);
                             // Running text by size, or by the layout model (references are set smaller).
                             let bodyish = ((size - body).abs() <= body * 0.1 && (u.lines.len() >= 2 || text.chars().count() >= 40))
                                 || matches!(u.class, Some(strata_ocr::layout::TEXT | strata_ocr::layout::LIST_ITEM));
@@ -4783,5 +4951,95 @@ mod tests {
         assert!(!continues("It ended.", "then"));
         assert!(continues("これは段落の途中で", "続く文章です。"));
         assert!(!continues("終わり。", "次"));
+        // A stop after an abbreviation ends no sentence.
+        assert!(continues("which may follow a cooling event, e.g.", "during a later stage"));
+        assert!(continues("the same procedure as in Brown et al.", "(2015), which gives"));
+        assert!(continues("as noted by A. B.", "and his students"));
+        assert!(!continues("as shown by Brown et al.", "The next step"));
+        assert!(!continues("deposited by unit F.", "Deposit G lies above"));
+        // "Fig." goes on with its number only: a word after it is text out of order.
+        assert!(continues("as the profile shows (Fig.", "3B), the slope"));
+        assert!(!continues("the largest values (Fig.", "shows that the"));
+        assert!(!ends_sentence("for comparison (cf."));
+        assert!(ends_sentence("described by Brown et al."));
+        assert!(ends_sentence("The answer was yes."));
+        assert_eq!(abbreviation_end("as in (i. e."), Some(Abbrev::Word));
+        assert_eq!(abbreviation_end("see Eqs."), Some(Abbrev::Number));
+        assert_eq!(abbreviation_end("Brown et al."), Some(Abbrev::Name));
+        assert_eq!(abbreviation_end("addressed to T.K."), Some(Abbrev::Name));
+        assert_eq!(abbreviation_end("since the eruption."), None);
+        assert_eq!(abbreviation_end("at 10 Ma."), None);
+        assert_eq!(abbreviation_end("Report 3."), None);
+    }
+
+    /// A line of `t` from `x0`, top `y0`, 10 pt per character, in font `font`.
+    fn line_at(t: &str, x0: f32, y0: f32, font: u16) -> RichLine {
+        let mut x = x0;
+        let chars: Vec<crate::rich::RichChar> = t
+            .chars()
+            .map(|c| {
+                let mut ch = rc(c, x, x + 10.0);
+                ch.bbox.y0 = y0;
+                ch.bbox.y1 = y0 + 10.0;
+                ch.font = font;
+                x += 10.0;
+                ch
+            })
+            .collect();
+        RichLine { bbox: RectF { x0, y0, x1: x, y1: y0 + 10.0 }, vertical: false, dir: [1.0, 0.0], joined: false, chars }
+    }
+
+    fn unit_of(lines: Vec<RichLine>) -> Unit {
+        let bbox = lines.iter().skip(1).fold(lines[0].bbox, |a, l| a.union(&l.bbox));
+        Unit { kind: UnitKind::Text, bbox, lines, class: None, group: None, refs: refs::Ref::No }
+    }
+
+    #[test]
+    fn japanese_section_numbers() {
+        assert_eq!(heading_number("3・2 試料の採取"), Some(2));
+        assert_eq!(heading_number("3・3\u{3000}試料の分析"), Some(2));
+        assert_eq!(heading_number("3. 2\u{3000}観測の方法"), Some(2));
+        assert_eq!(heading_number("3. 3 1990年以降の観測"), Some(2));
+        assert_eq!(heading_number("2-1-3 試料"), Some(3));
+        assert_eq!(heading_number("1・2年後に"), None);
+        assert_eq!(heading_number("3. 2つの試料を比べる"), None);
+        assert_eq!(heading_number("3. 2 samples were taken"), None);
+        // The end of a sentence is no heading.
+        assert!(japanese_sentence_end("この結果は今後さらに検討する必要がある．"));
+        assert!(japanese_sentence_end("り組みはここで一段落した。"));
+        assert!(!japanese_sentence_end("3．結論"));
+        assert!(!japanese_sentence_end("Density of Samples ．"));
+    }
+
+    #[test]
+    fn heading_at_the_end_of_a_block() {
+        let font = |name: &str| FontInfo { name: name.into(), bold: false, italic: false, monospaced: false, serif: false };
+        let fonts = [font("ABCDEF+Mincho"), font("Gothic"), font("GHIJKL+Mincho")];
+        let body = 10.0;
+        let block = |head_font: u16, prev: &str| {
+            unit_of(vec![
+                line_at("これは本文の最初の行であり次へ続く", 0.0, 0.0, 0),
+                line_at(prev, 0.0, 12.0, 0),
+                line_at("3・2 次の節", 0.0, 24.0, head_font),
+            ])
+        };
+        // In another font after a full stop: a heading.
+        assert_eq!(closing_heading_line(&block(1, "本文の続きで文が終わる．"), &fonts, body), Some(2));
+        // In the body's font (another subset of it), or after an open sentence: text.
+        assert_eq!(closing_heading_line(&block(2, "本文の続きで文が終わる．"), &fonts, body), None);
+        assert_eq!(closing_heading_line(&block(1, "本文の続きで文は終わらず"), &fonts, body), None);
+        // In the middle of the block, the paragraph after it in the body's font.
+        let mut u = block(1, "本文の続きで文が終わる．");
+        u.lines.push(line_at("次の節の本文がここから始まりさらに続く", 0.0, 36.0, 0));
+        assert_eq!(closing_heading_line(&u, &fonts, body), Some(2));
+    }
+
+    #[test]
+    fn one_line_indent() {
+        let para = unit_of(vec![line_at("The first line of a paragraph", 20.0, 0.0, 0), line_at("and the next line of it, which", 0.0, 12.0, 0), line_at("goes on to the end of it.", 0.0, 24.0, 0)]);
+        let units = vec![para, unit_of(vec![line_at("A paragraph of one line, set in.", 20.0, 40.0, 0)]), unit_of(vec![line_at("The last line of a paragraph.", 0.0, 60.0, 0)])];
+        assert!(first_line_indented(&units, 0, 10.0));
+        assert!(first_line_indented(&units, 1, 10.0));
+        assert!(!first_line_indented(&units, 2, 10.0));
     }
 }
