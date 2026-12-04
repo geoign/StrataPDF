@@ -58,6 +58,17 @@ fn unspace_letters(chars: &[RichChar]) -> Option<Vec<RichChar>> {
     Some(out)
 }
 
+/// A soft hyphen (U+00AD) inside a line, between letters or digits, that takes room:
+/// the next glyph starts where it ends. That is a hyphen or a range dash the font
+/// encodes as U+00AD ("10­20 ka", "II­IV", "U­Pb"). The soft hyphens publishers leave
+/// in the text before words ("in ­Word", "× ­10³") take no room and stay
+/// soft hyphens, to be dropped.
+fn drawn_soft_hyphen(before: Option<&RichChar>, shy: &RichChar, after: Option<&RichChar>) -> bool {
+    let (Some(a), Some(b)) = (before, after) else { return false };
+    let w = shy.bbox.width();
+    a.c.is_alphanumeric() && b.c.is_alphanumeric() && w > shy.size * 0.1 && (b.bbox.x0 - shy.bbox.x1).abs() < w * 0.3
+}
+
 /// Clean the characters of one line (horizontal text).
 /// Signs that take a word space on both sides in prose.
 const RELATIONS: [char; 9] = ['≤', '≥', '<', '>', '=', '±', '×', '→', '≈'];
@@ -109,6 +120,9 @@ pub(super) fn clean_line(chars: &[RichChar], fonts: &[FontInfo], scan: bool, mat
         let mut c = *c;
         if ruby(&c) {
             continue;
+        }
+        if c.c == '\u{AD}' && drawn_soft_hyphen(out.last(), &c, chars.get(i + 1)) {
+            c.c = '-';
         }
         if c.c == ' '
             && let (Some(tg), Some(a), Some(b)) = (tight_gap, i.checked_sub(1).and_then(|k| chars.get(k)), chars.get(i + 1))
@@ -332,6 +346,31 @@ mod tests {
         assert_eq!(text(&set("McDonald and GeoJSON", &[])), "McDonald and GeoJSON");
         // Kerning is far narrower than a word space.
         assert_eq!(text(&set("McDonald", &[(2, 0.3)])), "McDonald");
+    }
+
+    #[test]
+    fn soft_hyphens_inside_a_line() {
+        // Drawn: the next glyph starts where the hyphen ends ("10­20 ka").
+        let mut v = set("10\u{AD}20", &[]);
+        v[2].bbox.x1 = v[2].bbox.x0 + 3.0;
+        for c in &mut v[3..] {
+            c.bbox.x0 -= 2.0;
+            c.bbox.x1 -= 2.0;
+        }
+        assert_eq!(text(&v), "10-20");
+        // Taking no room: a mark the publisher left before a word, dropped later.
+        let mut v = set("x \u{AD}105", &[]);
+        for c in &mut v[3..] {
+            c.bbox.x0 -= 5.0;
+            c.bbox.x1 -= 5.0;
+        }
+        assert_eq!(text(&v), "x \u{AD}105");
+        let mut v = set("inter\u{AD}val", &[]);
+        for c in &mut v[6..] {
+            c.bbox.x0 -= 5.0;
+            c.bbox.x1 -= 5.0;
+        }
+        assert_eq!(text(&v), "inter\u{AD}val");
     }
 
     #[test]

@@ -2390,7 +2390,9 @@ fn join_hyphenated(prev: &mut Vec<Span>, next: &str, lex: &hyphen::Lexicon) -> b
     let keep = match (hyphen::word_before_hyphen(t), hyphen::word_after(next)) {
         // An en dash between words or numbers ("lithosphere–asthenosphere") stays.
         _ if h == '–' => true,
-        _ if h == '\u{00AD}' => false,
+        // A soft hyphen is a word broken by the typesetter; between numbers, where
+        // nothing is hyphenated, a range a font encodes as U+00AD ("112­" / "118").
+        _ if h == '\u{00AD}' => before.is_some_and(|c| c.is_ascii_digit()) && next.trim_start().starts_with(|c: char| c.is_ascii_digit()),
         // "GE-" / "OFON": the joined word is in the document.
         (Some(a), None) if hyphen::word_after_any(next).is_some_and(|b| lex.has_word(&format!("{a}{b}"))) => false,
         (Some(a), Some(b)) => lex.keep_hyphen(a, b),
@@ -2402,6 +2404,10 @@ fn join_hyphenated(prev: &mut Vec<Span>, next: &str, lex: &hyphen::Lexicon) -> b
     s.text.truncate(len);
     if !keep {
         s.text.truncate(len - h.len_utf8());
+    } else if h == '\u{00AD}' {
+        // (Soft hyphens left in the text are dropped later.)
+        s.text.truncate(len - h.len_utf8());
+        s.text.push('-');
     }
     true
 }
@@ -4758,6 +4764,21 @@ mod tests {
         let up = |c: char, y: f32, size: f32, right: f32| crate::rich::RichChar { c, bbox: RectF { x0: 100.0 + right - size * 0.8, y0: y - size * 0.5, x1: 100.0 + right + size * 0.2, y1: y }, origin: [100.0 + right, y], size, font: 0, bold: false, argb: 0 };
         let v = [up('m', 50.0, 10.0, 0.0), up('3', 45.0, 7.0, -3.5), up('a', 40.0, 10.0, 0.0), up('x', 35.0, 7.0, 1.5)];
         assert_eq!(scripts(&v, [0.0, -1.0], 10.0), "m^3a_x");
+    }
+
+    #[test]
+    fn soft_hyphens_at_line_ends() {
+        let lex = hyphen::Lexicon::default();
+        let join = |a: &str, b: &str| {
+            let mut v = vec![Span { text: a.into(), style: Style::default(), link: None }];
+            assert!(join_hyphenated(&mut v, b, &lex));
+            v[0].text.clone() + b
+        };
+        // A word broken by the typesetter.
+        assert_eq!(join("the geo\u{AD}", "thermal field"), "the geothermal field");
+        assert_eq!(join("the Rift\u{AD}", "Watch network"), "the RiftWatch network");
+        // A page range set with U+00AD.
+        assert_eq!(join("12, 112\u{AD}", "118."), "12, 112-118.");
     }
 
     #[test]
