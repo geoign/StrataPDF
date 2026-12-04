@@ -426,6 +426,9 @@ fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<
     }
     let d = result.ok_or("conversion stopped without a result")?;
 
+    for (page, why) in &d.skipped {
+        eprintln!("  warning: page {} left out: {why}", page + 1);
+    }
     let page_images = d.nodes.iter().filter(|n| matches!(n, Node::PageImage { .. })).count();
     if page_images > 0 && a.ocr.is_none() {
         eprintln!("  warning: {page_images} pages have no usable text layer and are kept as images; add --ocr needed to read them");

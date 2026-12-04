@@ -18,6 +18,7 @@
 //! for pages without its labels.
 
 mod chars;
+mod drops;
 mod entries;
 mod hyphen;
 pub mod markup;
@@ -122,6 +123,9 @@ pub struct ReflowDoc {
     /// Quality of the text layer another program's OCR left on scanned pages (`None`
     /// without such pages).
     pub ocr_layer: Option<crate::ocrq::LayerQuality>,
+    /// Pages left out (0-based) and why: MuPDF could not load or run them, or ran past
+    /// the time limit (`STRATA_PAGE_TIME_LIMIT`).
+    pub skipped: Vec<(u32, String)>,
 }
 
 impl ReflowDoc {
@@ -228,8 +232,12 @@ impl Document {
                             let _ = tx.send(ReflowEvent::Progress { done, total });
                             waker();
                         };
+                        drops::start();
                         match build(&eng, &opts, &progress, &cancel, &ocr, serial) {
-                            Ok(Some(doc)) => ReflowEvent::Done(Arc::new(doc)),
+                            Ok(Some(doc)) => {
+                                drops::finish(&path.to_string_lossy());
+                                ReflowEvent::Done(Arc::new(doc))
+                            }
                             Ok(None) => return,
                             Err(e) => ReflowEvent::Error(e),
                         }
@@ -1482,10 +1490,12 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
                             // (Japanese journals run the title as the head of every page.)
                             let title_like = p.page == 0 && line_size(l) > body * 1.08;
                             if !title_like {
+                                drops::line(p.page, "layout-page-header-footer", l);
                                 return false;
                             }
                         }
                         if opts.strip_headers && vertical_margin(l) {
+                            drops::line(p.page, "vertical-margin", l);
                             return false;
                         }
                         if opts.strip_headers && (l.bbox.y1 < h * 0.15 || l.bbox.y0 > h * 0.85) {
@@ -1495,6 +1505,7 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
                             // heads of the other pages repeat: a line larger than the body
                             // text there stays.)
                             if repeated.get(&k).copied().unwrap_or(0) >= threshold && n_pages > 1 && k.chars().filter(|&c| c != '#').count() >= 3 && alone_in_band(&l.bbox) && !(p.page == 0 && line_size(l) > body * 1.08) {
+                                drops::line(p.page, "running-head", l);
                                 return false;
                             }
                             // Lone page numbers in the margins.
@@ -1502,6 +1513,7 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
                             let band = if p.scan { 0.12 } else { 0.09 };
                             let margin = l.bbox.y1 < h * band || l.bbox.y0 > h * (1.0 - band);
                             if margin && t.trim().chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '—' | '－' | '―' | '−' | 'ー' | '–') || c.is_whitespace()) {
+                                drops::line(p.page, "page-number", l);
                                 return false;
                             }
                         }
@@ -1512,13 +1524,16 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
                             && l.chars.iter().any(|c| c.c.is_ascii_digit())
                             && l.text().trim().chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '—' | '－' | '―' | '−' | 'ー' | '–') || c.is_whitespace())
                         {
+                            drops::line(p.page, "side-page-number", l);
                             return false;
                         }
                         // Rotated text (margin stamps such as arXiv identifiers).
                         if !l.vertical && l.dir[1].abs() > 0.5 {
+                            drops::line(p.page, "rotated-text", l);
                             return false;
                         }
                         if opts.drop_ruby && line_size(l) < body * 0.6 && l.chars.iter().all(|c| matches!(c.c as u32, 0x3040..=0x30FF) || c.c.is_whitespace()) {
+                            drops::line(p.page, "ruby", l);
                             return false;
                         }
                         let _ = vertical;
@@ -1586,9 +1601,13 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
     let numbers = line_number_column(&units, body);
     let manuscript = !numbers.is_empty();
     let mut k = 0;
-    units.retain(|_| {
+    units.retain(|u| {
         k += 1;
-        !numbers.contains(&(k - 1))
+        let number = numbers.contains(&(k - 1));
+        if number {
+            drops::unit(p.page, "line-numbers", "", u);
+        }
+        !number
     });
     let mut units = merge_regions(units, p.ocr);
     if !vertical {
@@ -1699,6 +1718,7 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
                 overlap_frac(&u.bbox, &near) > 0.8
             }) {
                 *f = f.union(&u.bbox);
+                drops::unit(p.page, "figure-label", "", u);
                 *slot = None;
                 grew = true;
             }
@@ -1750,6 +1770,9 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
         // drawing is in the page image): a figure.
         if graphics >= 1 || members.len() >= 3 || p.scan {
             for i in members {
+                if let Some(u) = &texts[i] {
+                    drops::unit(p.page, "figure-text", "", u);
+                }
                 texts[i] = None;
             }
             figs.push(region);
@@ -1812,6 +1835,7 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
         // Running text survives inside a figure's box (on a scan, sizes vary).
         let bodyish = (u.lines.len() >= 3 && (u.size() - body).abs() < body * 0.1) || (prose_like(&u.text()) && u.text().split_whitespace().count() >= 8);
         if inside && !bodyish {
+            drops::unit(p.page, "inside-figure", "", &u);
             continue;
         }
         out.push(u);
@@ -1844,6 +1868,7 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
         match title {
             Some(j) if j != k => {
                 let num = out.remove(k);
+                drops::unit(p.page, "number-joined-to-heading", "", &num);
                 let j = if j > k { j - 1 } else { j };
                 let o = &mut out[j];
                 o.bbox = o.bbox.union(&num.bbox);
@@ -3413,19 +3438,47 @@ fn vertical_text_area(units: &[Unit], body: f32) -> (f32, f32) {
     if top > bottom { (0.0, 0.0) } else { (top, bottom) }
 }
 
+/// Runs a page with MuPDF within the time limit; a page that runs past it is run once
+/// more without its structure tree (see [`crate::doc::drop_struct_parents`]).
+fn run_page<T>(eng: &Engine, page: u32, run: impl Fn() -> Result<T, crate::doc::RunError>) -> Result<T, crate::doc::RunError> {
+    match run() {
+        Err(crate::doc::RunError::TimedOut(_)) if crate::doc::drop_struct_parents(eng, page as i32) => {
+            log::warn!("page {}: MuPDF ran past the time limit; running it again without its structure tree", page + 1);
+            run()
+        }
+        r => r,
+    }
+}
+
+/// A page's display list (with annotations), within the time limit.
+fn page_display_list(eng: &Engine, page: u32, limit: Option<std::time::Duration>) -> Option<mupdf::DisplayList> {
+    let pg = eng.load_page(page as i32).ok()?;
+    run_page(eng, page, || crate::doc::display_list_within(&pg, true, limit)).ok()
+}
+
 fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + Sync), cancel: &AtomicBool, ocr: &crate::ocr::OcrStore, serial: bool) -> Result<Option<ReflowDoc>, String> {
     let n = eng.page_count().map_err(|e| e.to_string())?.max(0) as usize;
     let total = n * 3;
     // `STRATA_DEBUG_TIMING`: time of each stage on stderr.
     let timing = std::env::var("STRATA_DEBUG_TIMING").is_ok();
     let t_start = std::time::Instant::now();
+    // A page that MuPDF cannot run in this time is left out (`ReflowDoc::skipped`).
+    let limit = crate::doc::page_time_limit();
+    let mut skipped: Vec<(u32, String)> = Vec::new();
     // Pass 1: extraction.
     let mut pages = Vec::with_capacity(n);
     for p in 0..n {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let Ok(page) = eng.load_page(p as i32) else { continue };
+        let page = match eng.load_page(p as i32) {
+            Ok(page) => page,
+            Err(e) => {
+                log::warn!("page {}: left out: {e}", p + 1);
+                skipped.push((p as u32, e.to_string()));
+                continue;
+            }
+        };
         let b = page.bounds().map_err(|e| e.to_string())?;
         // Without table hunting: it takes the indent of a paragraph's first line
         // for a table column and cuts the first character off into a cell of its
@@ -3437,9 +3490,24 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         if content_bytes(&eng, p as i32) > 4 << 20 {
             flags &= !mupdf::TextPageFlags::SEGMENT;
         }
-        let tp = page.to_text_page(flags | mupdf::TextPageFlags::COLLECT_VECTORS);
-        let Ok(tp) = tp else { continue };
+        let tp = match run_page(eng, p as u32, || crate::doc::text_page_within(&page, flags | mupdf::TextPageFlags::COLLECT_VECTORS, limit)) {
+            Ok(tp) => tp,
+            Err(e) => {
+                log::warn!("page {}: left out: {e}", p + 1);
+                drops::record(p as u32, "not-extracted", &e.to_string(), RectF::from(b), String::new);
+                skipped.push((p as u32, e.to_string()));
+                continue;
+            }
+        };
         let mut rich = RichPage::from_page(&page, &tp, b.width(), b.height());
+        if drops::on() {
+            for l in rich.blocks.iter().filter_map(|b| if let RichBlock::Text { lines, .. } = b { Some(lines) } else { None }).flatten() {
+                let hidden: String = l.chars.iter().filter(|c| c.size < MIN_VISIBLE_SIZE && !c.c.is_whitespace() && !c.c.is_control()).map(|c| c.c).collect();
+                if !hidden.is_empty() {
+                    drops::record(p as u32, "invisible", "", l.bbox, || hidden);
+                }
+            }
+        }
         drop_invisible_chars(&mut rich);
         // OCR text replaces an unusable text layer; the engine's line classes stand in
         // for the layout model's.
@@ -3531,7 +3599,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             let end = (start + batch).min(pages.len());
             for p in &mut pages[start..end] {
                 if !p.ocr && layout_worth(p) {
-                    p.dl = eng.load_page(p.page as i32).ok().and_then(|pg| pg.to_display_list(true).ok());
+                    p.dl = page_display_list(eng, p.page, limit);
                 }
             }
             run_layout(&model, &mut pages[start..end], serial, cancel, &|done| progress(n + start + done, total));
@@ -3546,7 +3614,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
     }
 
     // Pass 2: per page layout and classification.
-    let mut doc = ReflowDoc { vertical, ..Default::default() };
+    let mut doc = ReflowDoc { vertical, skipped, ..Default::default() };
     // Another program's OCR text on scanned pages: a poor one is worth reading again.
     let foreign: Vec<String> = pages.iter().filter(|p| p.scan && !p.ocr).map(|p| page_text(&p.rich)).collect();
     doc.ocr_layer = crate::ocrq::LayerQuality::assess_document(&foreign, pages.len());
@@ -3587,12 +3655,14 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         }
         let t_page = std::time::Instant::now();
         if covers[pi] {
+            drops::record(p.page, "cover-sheet", "", RectF { x0: 0.0, y0: 0.0, x1: p.rich.width, y1: p.rich.height }, || page_text(&p.rich));
             doc.fill_anchors((p.page, 0.0));
             doc.nodes.push(Node::PageStart { page: p.page });
             doc.fill_anchors((p.page, 0.0));
             progress(2 * n + pi + 1, total);
             continue;
         }
+        let drops_mark = drops::mark();
         let (mut units, manuscript) = page_units(p, body, &repeated, pages.len(), opts, vertical);
         let t_units = t_page.elapsed();
         // Double-spaced manuscripts leave a blank line's height between lines.
@@ -3622,7 +3692,11 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             ordered.retain(|u| {
                 let t = u.text();
                 let head = u.kind == UnitKind::Text && u.lines.len() == 1 && u.bbox.y1 < h * 0.12 && t.chars().count() <= 60 && caption_kind(&t).is_none();
-                !(head && running_head_of(&t, &front_marks))
+                let drop = head && running_head_of(&t, &front_marks);
+                if drop {
+                    drops::unit(p.page, "ocr-running-head", "", u);
+                }
+                !drop
             });
         }
         // A numbered heading that opens a block ("I. はじめに", then the paragraph):
@@ -3760,8 +3834,9 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         doc.fill_anchors((p.page, 0.0));
         doc.nodes.push(Node::PageStart { page: p.page });
         doc.fill_anchors((p.page, 0.0));
-        // This page's display list, for crops; dropped with the page.
-        let page_dl = eng.load_page(p.page as i32).ok().and_then(|pg| pg.to_display_list(true).ok());
+        // This page's display list, for crops: made at the first crop (pages of text
+        // alone need none), dropped with the page.
+        let page_dl: std::cell::OnceCell<Option<mupdf::DisplayList>> = std::cell::OnceCell::new();
         // The turned text inside a region: `Some(runs down)` when it outweighs the
         // upright text, for a landscape figure set sideways on the page.
         let turned_in = |r: &RectF| -> Option<bool> {
@@ -3780,7 +3855,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             (up + dn >= 40 && up + dn > upright * 3).then_some(dn > up)
         };
         let crop = |bbox: RectF, scale: f32, doc: &mut ReflowDoc| -> Option<usize> {
-            let dl = page_dl.as_ref()?;
+            let dl = page_dl.get_or_init(|| page_display_list(eng, p.page, limit)).as_ref()?;
             let pad = RectF { x0: bbox.x0 - 2.0, y0: bbox.y0 - 2.0, x1: bbox.x1 + 2.0, y1: bbox.y1 + 2.0 };
             let t_crop = std::time::Instant::now();
             let (w, h, png) = render_region_png(dl, pad, scale).ok()?;
@@ -3821,6 +3896,9 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         let poor = (p.scan && !p.ocr && ocr_layer_quality(&p.rich) < 0.4).then(|| "OCR テキスト層の品質が低いページ".to_string());
         if let Some(reason) = needs_ocr(&p.rich).or(rotated).or(poor) {
             let full = RectF { x0: 0.0, y0: 0.0, x1: p.rich.width, y1: p.rich.height };
+            // (The whole text layer, in place of what the units above dropped.)
+            drops::truncate(drops_mark);
+            drops::record(p.page, "page-image", &reason, full, || page_text(&p.rich));
             if let Some(img) = crop(full, opts.image_scale, &mut doc) {
                 if sideways {
                     turn_upright(&mut doc.images[img], down > 0);
@@ -3868,6 +3946,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                         }
                         doc.nodes.push(Node::Figure { image: img, caption });
                         last_caption = Some((doc.nodes.len() - 1, next.size(), next.bbox, p.page));
+                    } else {
+                        drops::unit(p.page, "caption-of-failed-crop", "", next);
                     }
                     i += 2;
                     continue;
@@ -3885,12 +3965,14 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             let size = u.size();
             // Glyphs of a badge or icon font, all undecodable.
             if chars::is_junk(&text) {
+                drops::unit(p.page, "junk-glyphs", "", u);
                 i += 1;
                 continue;
             }
             // OCR's reading of a figure's lettering: a few lines of the same words over
             // and over, no Japanese.
             if p.ocr && u.lines.len() <= 3 && !text.chars().any(is_cjk) && repetitive(&text) {
+                drops::unit(p.page, "ocr-figure-lettering", "", u);
                 i += 1;
                 continue;
             }
@@ -4065,6 +4147,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                 // Panel labels inside a figure that OCR read as captions ("(a) (b) (c)",
                 // "(2)", "A'"): the figure shows them.
                 None if u.class == Some(CAPTION) && p.ocr && panel_labels(&text) => {
+                    drops::unit(p.page, "ocr-panel-labels", "", u);
                     i += 1;
                     continue;
                 }
@@ -4884,17 +4967,24 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         };
         let edge = i == 0 || matches!(doc.nodes[i - 1], Node::PageStart { .. }) || matches!(doc.nodes.get(i + 1), None | Some(Node::PageStart { .. }));
         match &doc.nodes[i] {
-            Node::Heading { spans, .. } if digits(spans) => doc.nodes[i] = Node::Paragraph { spans: Vec::new() },
-            Node::Paragraph { spans } if edge && digits(spans) => doc.nodes[i] = Node::Paragraph { spans: Vec::new() },
+            Node::Heading { spans, .. } if digits(spans) => {
+                drops::node(doc.anchors.get(i).copied(), "page-number", &spans_text(spans));
+                doc.nodes[i] = Node::Paragraph { spans: Vec::new() };
+            }
+            Node::Paragraph { spans } if edge && digits(spans) => {
+                drops::node(doc.anchors.get(i).copied(), "page-number", &spans_text(spans));
+                doc.nodes[i] = Node::Paragraph { spans: Vec::new() };
+            }
             _ => {}
         }
     }
     // Article-type labels and badges set like headings around the title ("OPEN",
     // "RESEARCH ARTICLE") are no headings.
-    for n in doc.nodes.iter_mut().take(40) {
+    for (k, n) in doc.nodes.iter_mut().enumerate().take(40) {
         if let Node::Heading { spans, .. } = n
             && is_kicker(&spans_text(spans))
         {
+            drops::node(doc.anchors.get(k).copied(), "kicker", &spans_text(spans));
             *n = Node::Paragraph { spans: Vec::new() };
         }
     }
@@ -4931,6 +5021,23 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         && let Some(Node::Heading { spans, .. }) = doc.nodes.iter().find(|n| matches!(n, Node::Heading { .. }))
     {
         doc.title = spans_text(spans);
+    }
+    // (For `STRATA_DEBUG_DROPS`.) Text that shows as a formula's image or LaTeX, or as
+    // a table's rows.
+    if drops::on() {
+        for n in &doc.nodes {
+            match n {
+                Node::Formula { image, text, latex, .. } => {
+                    let im = &doc.images[*image];
+                    drops::record(im.page, "formula", if latex.is_some() { "latex" } else { "image" }, im.bbox, || text.clone());
+                }
+                Node::Table { image, rows, .. } => {
+                    let im = &doc.images[*image];
+                    drops::record(im.page, "table", "rows", im.bbox, || rows.join("\n"));
+                }
+                _ => {}
+            }
+        }
     }
     Ok(Some(doc))
 }

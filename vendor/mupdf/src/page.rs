@@ -42,6 +42,12 @@ impl Page {
         Self { inner: nonnull }
     }
 
+    /// StrataPDF patch: the `fz_page` pointer, for direct MuPDF calls (running the page
+    /// with a cookie). Valid while `self` lives.
+    pub fn as_raw(&self) -> *mut fz_page {
+        self.inner.as_ptr()
+    }
+
     pub fn bounds(&self) -> Result<Rect, Error> {
         unsafe { ffi_try!(mupdf_bound_page(context(), self.as_ptr().cast_mut())) }.map(Into::into)
     }

@@ -6,11 +6,12 @@
 //! Permission flags in encrypted PDFs are deliberately ignored: once a file can
 //! be decrypted, everything the engine can do is allowed.
 
+use std::ffi::{c_char, c_int};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -294,6 +295,130 @@ pub(crate) fn open_engine(path: &Path, password: Option<&str>) -> Result<(Engine
     } else {
         Ok((Engine::Other(doc), Vec::new()))
     }
+}
+
+// ------------------------------------------------------------------ page time limit
+
+/// How long MuPDF may take to interpret one page when a document is converted, before
+/// it is stopped: `STRATA_PAGE_TIME_LIMIT` in seconds (0: no limit), else 30 s. (The
+/// pages of a sample of 99 papers took at most 3 s; the tagged pages of one paper took
+/// hours, see [`drop_struct_parents`].)
+pub(crate) fn page_time_limit() -> Option<Duration> {
+    time_limit(std::env::var("STRATA_PAGE_TIME_LIMIT").ok().as_deref())
+}
+
+fn time_limit(var: Option<&str>) -> Option<Duration> {
+    match var.and_then(|v| v.trim().parse::<f64>().ok()) {
+        Some(s) if s > 0.0 => Duration::try_from_secs_f64(s).ok(),
+        Some(_) => None,
+        None => Some(Duration::from_secs(30)),
+    }
+}
+
+/// Why a page could not be run.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RunError {
+    /// MuPDF was stopped at the time limit.
+    TimedOut(Duration),
+    Failed(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::TimedOut(d) if d.as_secs() == 0 => write!(f, "stopped after {} ms", d.as_millis()),
+            RunError::TimedOut(d) => write!(f, "stopped after {:.0} s", d.as_secs_f32()),
+            RunError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+// src/page_run.c
+unsafe extern "C" {
+    fn strata_stext_page_with_cookie(ctx: *mut mupdf_sys::fz_context, page: *mut mupdf_sys::fz_page, flags: c_int, cookie: *mut mupdf_sys::fz_cookie, cut: *mut c_int, err: *mut c_char, err_len: c_int) -> *mut mupdf_sys::fz_stext_page;
+    fn strata_display_list_with_cookie(ctx: *mut mupdf_sys::fz_context, page: *mut mupdf_sys::fz_page, annots: c_int, cookie: *mut mupdf_sys::fz_cookie, cut: *mut c_int, err: *mut c_char, err_len: c_int) -> *mut mupdf_sys::fz_display_list;
+}
+
+/// Calls `f` with a MuPDF cookie that a watchdog thread aborts once `limit` has passed
+/// (MuPDF looks at it before each operator of a content stream; the shims in
+/// page_run.c say whether the run was cut short).
+fn with_cookie<T>(limit: Option<Duration>, f: impl FnOnce(*mut mupdf_sys::fz_cookie) -> T) -> T {
+    // SAFETY: a cookie is plain integers, all zero to start with.
+    let mut cookie: mupdf_sys::fz_cookie = unsafe { std::mem::zeroed() };
+    let ptr: *mut mupdf_sys::fz_cookie = &mut cookie;
+    let Some(limit) = limit else { return f(ptr) };
+    // SAFETY: `abort` is a C int, laid out as an `AtomicI32`, and outlives the scope below.
+    // MuPDF reads it without synchronisation while another thread may set it: the use
+    // its documentation describes for cookies.
+    let abort: &AtomicI32 = unsafe { &*(std::ptr::addr_of_mut!((*ptr).abort) as *const AtomicI32) };
+    let (done, wait) = bounded::<()>(1);
+    thread::scope(|s| {
+        s.spawn(move || {
+            if matches!(wait.recv_timeout(limit), Err(crossbeam_channel::RecvTimeoutError::Timeout)) {
+                abort.store(1, Ordering::Relaxed);
+            }
+        });
+        let out = f(ptr);
+        let _ = done.send(());
+        out
+    })
+}
+
+fn c_message(err: &[c_char]) -> String {
+    let bytes: Vec<u8> = err.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    let s = String::from_utf8_lossy(&bytes).into_owned();
+    if s.is_empty() { "MuPDF error".into() } else { s }
+}
+
+/// The structured text of a page, as [`mupdf::Page::to_text_page`] makes it, unless
+/// MuPDF runs past `limit`.
+pub(crate) fn text_page_within(page: &mupdf::Page, flags: TextPageFlags, limit: Option<Duration>) -> Result<mupdf::TextPage, RunError> {
+    let ctx = mupdf::context::raw_context();
+    let mut err: [c_char; 256] = [0; 256];
+    let mut cut: c_int = 0;
+    let raw = with_cookie(limit, |cookie| {
+        // SAFETY: the context is this thread's, the page is alive, the buffer is as long as said.
+        unsafe { strata_stext_page_with_cookie(ctx, page.as_raw(), flags.bits() as c_int, cookie, &mut cut, err.as_mut_ptr(), err.len() as c_int) }
+    });
+    if cut != 0 {
+        return Err(RunError::TimedOut(limit.unwrap_or_default()));
+    }
+    // SAFETY: the shim returns a new page that nothing else owns, or null.
+    unsafe { mupdf::TextPage::from_raw(raw) }.map_err(|_| RunError::Failed(c_message(&err)))
+}
+
+/// A page's display list, as [`mupdf::Page::to_display_list`] makes it, unless MuPDF
+/// runs past `limit`.
+pub(crate) fn display_list_within(page: &mupdf::Page, annots: bool, limit: Option<Duration>) -> Result<DisplayList, RunError> {
+    let ctx = mupdf::context::raw_context();
+    let mut err: [c_char; 256] = [0; 256];
+    let mut cut: c_int = 0;
+    let raw = with_cookie(limit, |cookie| {
+        // SAFETY: as in `text_page_within`.
+        unsafe { strata_display_list_with_cookie(ctx, page.as_raw(), annots as c_int, cookie, &mut cut, err.as_mut_ptr(), err.len() as c_int) }
+    });
+    if cut != 0 {
+        return Err(RunError::TimedOut(limit.unwrap_or_default()));
+    }
+    // SAFETY: the shim returns a new list that nothing else owns, or null.
+    unsafe { DisplayList::from_raw(raw) }.map_err(|_| RunError::Failed(c_message(&err)))
+}
+
+/// Makes MuPDF ignore the structure tree on a PDF page (in memory only) by removing
+/// the page's `/StructParents`; false if it has none. MuPDF looks up the structure
+/// element of every marked-content sequence it runs (and of the open ones at every
+/// string it shows). Where the elements list their content by marked-content reference
+/// dictionaries instead of numbers, each lookup misses and searches the page's whole
+/// list of elements and their kids: a paper whose paragraph elements span pages with
+/// thousands of references each took hours per page. Without the entry the text is the
+/// same; only alternate text stored on structure elements (not in the content) is lost.
+pub(crate) fn drop_struct_parents(eng: &Engine, page: i32) -> bool {
+    let Engine::Pdf(pdf) = eng else { return false };
+    let Ok(mut obj) = pdf.find_page(page) else { return false };
+    if !matches!(obj.get_dict("StructParents"), Ok(Some(_))) {
+        return false;
+    }
+    obj.dict_delete("StructParents").is_ok()
 }
 
 /// When the page tree is lost (truncated or corrupted file) but page objects
@@ -871,5 +996,60 @@ fn doc_thread(mut eng: Engine, rx: Receiver<Cmd>, waker: Waker, ocr: Arc<crate::
                 send(reply, v, true, &waker);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod page_run_tests {
+    use super::*;
+    use mupdf::Buffer;
+
+    #[test]
+    fn time_limit_from_the_variable() {
+        assert_eq!(time_limit(None), Some(Duration::from_secs(30)));
+        assert_eq!(time_limit(Some(" 2.5 ")), Some(Duration::from_millis(2500)));
+        assert_eq!(time_limit(Some("0")), None, "0: no limit");
+        assert_eq!(time_limit(Some("-1")), None);
+        assert_eq!(time_limit(Some("inf")), None);
+        assert_eq!(time_limit(Some("soon")), Some(Duration::from_secs(30)), "a value that is no number is ignored");
+        assert_eq!(RunError::TimedOut(Duration::from_secs(30)).to_string(), "stopped after 30 s");
+        assert_eq!(RunError::TimedOut(Duration::from_millis(50)).to_string(), "stopped after 50 ms");
+    }
+
+    /// A one-page PDF whose content stream draws `strokes` lines, and whose page has a
+    /// `/StructParents` entry.
+    fn engine(strokes: usize) -> Engine {
+        let mut pdf = PdfDocument::new();
+        pdf.new_page((600.0f32, 800.0f32)).unwrap();
+        let content = "0 0 m 10 10 l S\n".repeat(strokes);
+        let stream = pdf.add_stream(&Buffer::from_bytes(content.as_bytes()).unwrap(), None, false).unwrap();
+        let mut page = pdf.find_page(0).unwrap();
+        page.dict_put("Contents", stream).unwrap();
+        page.dict_put("StructParents", mupdf::pdf::PdfObject::new_int(0).unwrap()).unwrap();
+        Engine::Pdf(pdf)
+    }
+
+    #[test]
+    fn a_page_that_runs_too_long_is_stopped() {
+        let eng = engine(300_000);
+        let page = eng.load_page(0).unwrap();
+        // (A limit of zero: the watchdog stops the run at once, however fast the machine.)
+        let now = Some(Duration::ZERO);
+        assert_eq!(text_page_within(&page, TextPageFlags::COLLECT_VECTORS, now).err(), Some(RunError::TimedOut(Duration::ZERO)));
+        assert_eq!(display_list_within(&page, true, now).err(), Some(RunError::TimedOut(Duration::ZERO)));
+        // Without a limit, or within it, the page comes out whole.
+        assert!(text_page_within(&page, TextPageFlags::COLLECT_VECTORS, None).is_ok());
+        let small = engine(10);
+        let page = small.load_page(0).unwrap();
+        assert!(text_page_within(&page, TextPageFlags::COLLECT_VECTORS, Some(Duration::from_secs(60))).is_ok());
+        assert!(display_list_within(&page, true, Some(Duration::from_secs(60))).is_ok());
+    }
+
+    #[test]
+    fn struct_parents_are_dropped_once() {
+        let eng = engine(1);
+        assert!(drop_struct_parents(&eng, 0));
+        assert!(!drop_struct_parents(&eng, 0), "nothing left to drop");
+        assert!(!drop_struct_parents(&eng, 5), "no such page");
     }
 }

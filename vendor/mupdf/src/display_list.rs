@@ -17,7 +17,8 @@ impl DisplayList {
     ///
     /// `ptr` may be null, in which case this returns [`Error::UnexpectedNullPtr`]. If non-null, it
     /// must be a valid, well-aligned [`fz_display_list`] pointer owned by the returned wrapper.
-    pub(crate) unsafe fn from_raw(ptr: *mut fz_display_list) -> Result<Self, Error> {
+    /// (StrataPDF patch: public, for display lists made by a direct MuPDF call.)
+    pub unsafe fn from_raw(ptr: *mut fz_display_list) -> Result<Self, Error> {
         Ok(Self {
             inner: non_null(ptr)?,
         })
