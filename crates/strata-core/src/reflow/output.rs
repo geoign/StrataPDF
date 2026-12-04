@@ -53,14 +53,16 @@ pub fn image_link(dir_name: &str, id: &str) -> String {
 
 /// Markdown's own characters escaped. `#`, `>`, `|` and list markers matter only at
 /// the start of a line, where [`guard_line`] takes care of them; brackets only when
-/// they could form a link; `<` only where a tag could start.
+/// they could form a link; `<` only where a tag could start. `~` and `$` are escaped
+/// because readers with strikethrough and math take "~10 km … ~20 km" and
+/// "$5 and $10" for markup.
 fn esc_md(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     let linkish = s.contains("](");
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         match c {
-            '\\' | '*' | '_' | '`' => {
+            '\\' | '*' | '_' | '`' | '~' | '$' => {
                 o.push('\\');
                 o.push(c);
             }
@@ -249,59 +251,167 @@ fn spans_html_in(spans: &[Span], vertical: bool) -> String {
     o
 }
 
+/// Punctuation that opens an emphasised run is always written outside the markers:
+/// "*,*", "**, Name**" and "*. Journal*" are no emphasis to a Markdown reader.
+fn opening_punct(c: char) -> bool {
+    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '*' | '†' | '‡' | '§')
+}
+
+/// Unicode punctuation and symbols (general categories P and S) as far as documents use
+/// them. CommonMark's flanking rules treat these specially: an emphasis marker between a
+/// letter and one of them neither opens nor closes ("**語（注）**続き" stays literal).
+fn md_punct(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(c as u32,
+            0xA1..=0xA9 | 0xAB | 0xAC | 0xAE..=0xB1 | 0xB4 | 0xB6..=0xB8 | 0xBB | 0xBF | 0xD7 | 0xF7
+            | 0x2010..=0x2027 | 0x2030..=0x205E | 0x207A..=0x207E | 0x208A..=0x208E | 0x20A0..=0x20C0
+            | 0x2103 | 0x2109 | 0x2116 | 0x2122 | 0x2190..=0x245F | 0x2500..=0x2775 | 0x2794..=0x2BFF
+            | 0x2E00..=0x2E7F | 0x3001..=0x3003 | 0x3008..=0x3020 | 0x3030 | 0x303D | 0x30A0 | 0x30FB
+            | 0xFE10..=0xFE19 | 0xFE30..=0xFE6B | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40
+            | 0xFF5B..=0xFF65 | 0xFFE0..=0xFFEE)
+}
+
 pub fn spans_md(spans: &[Span]) -> String {
     let mut o = String::new();
-    for s in spans {
-        let (lead, core, trail) = {
+    let mut i = 0;
+    while i < spans.len() {
+        let s = &spans[i];
+        if s.style.math {
             let t = s.text.as_str();
             let core = t.trim();
-            let lead = &t[..t.len() - t.trim_start().len()];
-            let trail = &t[t.trim_end().len()..];
-            (lead, core, trail)
-        };
-        if core.is_empty() {
-            o.push_str(&s.text);
-            continue;
-        }
-        if s.style.math {
-            o.push_str(&format!("{lead}${core}${trail}"));
-            continue;
-        }
-        // Punctuation opening an emphasised run stays outside the markers: "*,*",
-        // "**, Name**" and "*. Journal*" are no emphasis to a Markdown reader.
-        let emphasised = (s.style.bold || s.style.italic || s.style.mono) && core.chars().any(char::is_alphanumeric);
-        let start = if emphasised { core.find(|c: char| !(matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '*' | '†' | '‡' | '§') || c.is_whitespace())).unwrap_or(core.len()) } else { 0 };
-        let (open, inner) = core.split_at(start);
-        let mut t = esc_md(inner);
-        if !inner.is_empty() && emphasised {
-            if s.style.mono {
-                t = format!("`{}`", inner.replace('`', "'"));
+            if core.is_empty() {
+                o.push_str(t);
+            } else {
+                o.push_str(&format!("{}${core}${}", &t[..t.len() - t.trim_start().len()], &t[t.trim_end().len()..]));
             }
-            if s.style.italic {
+            i += 1;
+            continue;
+        }
+        // Spans with the same emphasis and link are written as one run: markers for each
+        // span would touch ("*a**b*", "**a****b**") and read as other emphasis.
+        let mut j = i + 1;
+        while j < spans.len()
+            && !spans[j].style.math
+            && spans[j].style.bold == s.style.bold
+            && spans[j].style.italic == s.style.italic
+            && spans[j].link == s.link
+        {
+            j += 1;
+        }
+        md_run(&mut o, &spans[i..j], spans.get(j));
+        i = j;
+    }
+    o
+}
+
+/// One run of spans that share emphasis and link, appended to `o`; `next` is the span after
+/// the run. Spaces at both ends go outside the markers, and so does punctuation (or a
+/// superscript, subscript or code) where a marker next to it would not open or close
+/// because the text on its other side is a letter or another marker.
+fn md_run(o: &mut String, run: &[Span], next: Option<&Span>) {
+    let atoms: Vec<(char, usize)> = run.iter().enumerate().flat_map(|(k, s)| s.text.chars().map(move |c| (c, k))).collect();
+    let wrapped = |k: usize| run[k].style.sup || run[k].style.sub || run[k].style.mono;
+    let punct = |x: &(char, usize)| md_punct(x.0) || wrapped(x.1);
+    let marks = run[0].style.bold || run[0].style.italic;
+    let (mut a, mut b) = (0, atoms.len());
+    while a < b && atoms[a].0.is_whitespace() {
+        a += 1;
+    }
+    while b > a && atoms[b - 1].0.is_whitespace() {
+        b -= 1;
+    }
+    let mut emph = false;
+    if marks && atoms[a..b].iter().any(|x| x.0.is_alphanumeric()) {
+        let (a0, b0) = (a, b);
+        while a < b && (opening_punct(atoms[a].0) || atoms[a].0.is_whitespace()) {
+            a += 1;
+        }
+        // An opening marker after a letter (or after another marker, which joins it into
+        // one run) opens only before a letter.
+        let prev = if a > 0 { Some(atoms[a - 1].0) } else { o.chars().last() };
+        if prev.is_some_and(|p| !p.is_whitespace() && (!md_punct(p) || p == '*')) {
+            while a < b && (punct(&atoms[a]) || atoms[a].0.is_whitespace()) {
+                a += 1;
+            }
+        }
+        let after = if b < atoms.len() { Some(atoms[b].0) } else { next.and_then(|n| n.text.chars().next()) };
+        let next_marks = b == atoms.len() && next.is_some_and(|n| (n.style.bold || n.style.italic) && !n.style.math);
+        if after.is_some_and(|c| !c.is_whitespace() && (!md_punct(c) || next_marks)) {
+            while b > a && (punct(&atoms[b - 1]) || atoms[b - 1].0.is_whitespace()) {
+                b -= 1;
+            }
+        }
+        emph = atoms[a..b].iter().any(|x| x.0.is_alphanumeric());
+        if !emph {
+            (a, b) = (a0, b0);
+        }
+    }
+    md_chunks(o, &atoms[..a], run, marks);
+    let mut t = String::new();
+    md_chunks(&mut t, &atoms[a..b], run, marks && !emph);
+    if emph {
+        if run[0].style.italic {
+            t = format!("*{t}*");
+        }
+        if run[0].style.bold {
+            t = format!("**{t}**");
+        }
+    }
+    // Links to pages of the PDF mean nothing outside it.
+    if let Some(l) = &run[0].link
+        && !l.starts_with('#')
+        && a < b
+    {
+        t = format!("[{t}]({})", l.replace(' ', "%20").replace('(', "%28").replace(')', "%29"));
+    }
+    o.push_str(&t);
+    md_chunks(o, &atoms[b..], run, marks);
+}
+
+/// The characters `atoms` (each with the index of its span in `run`) as Markdown: escaped,
+/// code in backticks, superscripts and subscripts in tags. With `marks`, superscripts and
+/// subscripts left outside the run's markers carry the emphasis inside their tags, where
+/// a marker always opens and closes ("<sub>**Obs**</sub>").
+fn md_chunks(o: &mut String, atoms: &[(char, usize)], run: &[Span], marks: bool) {
+    let mut i = 0;
+    while i < atoms.len() {
+        let k = atoms[i].1;
+        let mut j = i;
+        while j < atoms.len() && atoms[j].1 == k {
+            j += 1;
+        }
+        let text: String = atoms[i..j].iter().map(|x| x.0).collect();
+        i = j;
+        let core = text.trim();
+        if core.is_empty() {
+            o.push_str(&text);
+            continue;
+        }
+        let st = &run[k].style;
+        let mut t = if st.mono && core.chars().any(char::is_alphanumeric) {
+            let start = core.find(|c: char| !(opening_punct(c) || c.is_whitespace())).unwrap_or(core.len());
+            let (open, inner) = core.split_at(start);
+            format!("{}`{}`", esc_md(open), inner.replace('`', "'"))
+        } else {
+            esc_md(core)
+        };
+        if marks && (st.sup || st.sub) && core.chars().any(char::is_alphanumeric) {
+            if st.italic {
                 t = format!("*{t}*");
             }
-            if s.style.bold {
+            if st.bold {
                 t = format!("**{t}**");
             }
         }
-        if s.style.sup {
+        if st.sup {
             t = format!("<sup>{t}</sup>");
-        } else if s.style.sub {
+        } else if st.sub {
             t = format!("<sub>{t}</sub>");
         }
-        // Links to pages of the PDF mean nothing outside it.
-        if let Some(l) = &s.link
-            && !l.starts_with('#')
-        {
-            t = format!("[{t}]({})", l.replace(' ', "%20").replace('(', "%28").replace(')', "%29"));
-        }
-        o.push_str(lead);
-        o.push_str(&esc_md(open));
+        o.push_str(&text[..text.len() - text.trim_start().len()]);
         o.push_str(&t);
-        o.push_str(trail);
+        o.push_str(&text[text.trim_end().len()..]);
     }
-    // Adjacent emphasis markers of separate spans would read as `****`.
-    o.replace("****", "")
 }
 
 fn plain(spans: &[Span]) -> String {
@@ -702,8 +812,38 @@ mod tests {
     #[test]
     fn punctuation_stays_outside_emphasis() {
         assert_eq!(spans_md(&[sp("(E57", false, false), sp(",", false, true), sp(")", false, false)]), "(E57,)");
-        assert_eq!(spans_md(&[sp("Name", true, false), sp(", Manon Bickert", true, false)]), "**Name**, **Manon Bickert**".replace("****", ""));
+        assert_eq!(spans_md(&[sp("Name", true, false), sp(", Manon Bickert", true, false)]), "**Name, Manon Bickert**");
         assert_eq!(spans_md(&[sp("ridges", false, false), sp(". Journal of Geology", false, true), sp(" 84", false, false)]), "ridges. *Journal of Geology* 84");
+    }
+
+    #[test]
+    fn emphasis_closes_next_to_cjk_punctuation() {
+        // A marker between a letter and punctuation does not open or close.
+        assert_eq!(spans_md(&[sp("変化によって", false, false), sp("，現在，", true, false), sp("海洋", false, false)]), "変化によって，**現在**，海洋");
+        assert_eq!(spans_md(&[sp("語（注）", true, false), sp("続き", false, false)]), "**語（注**）続き");
+        assert_eq!(spans_md(&[sp("本文", false, false), sp("「強調」", true, false), sp("本文", false, false)]), "本文「**強調**」本文");
+        // Before a space the punctuation may stay inside.
+        assert_eq!(spans_md(&[sp("Results.", true, false), sp(" We found", false, false)]), "**Results.** We found");
+    }
+
+    #[test]
+    fn adjacent_emphasis_reads_as_written() {
+        assert_eq!(spans_md(&[sp("Annu. Rep. Active Fault Pa", false, true), sp("leoearthquake Res.,", false, true), sp(" ", false, false), sp("7", true, false)]), "*Annu. Rep. Active Fault Paleoearthquake Res.,* **7**");
+        assert_eq!(spans_md(&[sp("a", true, false), sp("b", false, true)]), "**a***b*");
+        assert_eq!(spans_md(&[sp("a.", true, false), sp("b", false, true)]), "**a**.*b*");
+        let mono = Span { text: "a****b".into(), style: super::super::Style { mono: true, ..Default::default() }, link: None };
+        assert_eq!(spans_md(&[mono]), "`a****b`");
+    }
+
+    #[test]
+    fn scripts_inside_emphasis() {
+        let sub = Span { text: "2".into(), style: super::super::Style { italic: true, sub: true, ..Default::default() }, link: None };
+        assert_eq!(spans_md(&[sp("H", false, true), sub.clone(), sp("O", false, true)]), "*H<sub>2</sub>O*");
+        // A marker before a tag would follow a letter: the script stays outside.
+        let sup = Span { text: "2".into(), style: super::super::Style { italic: true, sup: true, ..Default::default() }, link: None };
+        assert_eq!(spans_md(&[sp("x", false, false), sup]), "x<sup>*2*</sup>");
+        let bold_sub = Span { text: "Obs".into(), style: super::super::Style { bold: true, sub: true, ..Default::default() }, link: None };
+        assert_eq!(spans_md(&[sp("d", true, true), bold_sub]), "***d***<sub>**Obs**</sub>");
     }
 
     #[test]
@@ -738,6 +878,8 @@ mod tests {
     fn escapes_are_sparse() {
         assert_eq!(esc_md("Mg# of 49 and <2 kbar [3]"), "Mg# of 49 and <2 kbar [3]");
         assert_eq!(esc_md("<b>x</b> a_b *c*"), "\\<b>x\\</b> a\\_b \\*c\\*");
+        assert_eq!(esc_md("~10 km and ~20 km"), "\\~10 km and \\~20 km");
+        assert_eq!(esc_md("costs $5 and $10"), "costs \\$5 and \\$10");
     }
 
     #[test]
