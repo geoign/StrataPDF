@@ -218,7 +218,9 @@ pub(super) fn clean_line(chars: &[RichChar], fonts: &[FontInfo], scan: bool, mat
             && !letter_spaced
             && let Some(a) = out.last()
             && a.c.is_lowercase()
-            && c.c.is_lowercase()
+            // (Also before a capital, "ofFlow": a name in camel case, "McDonald",
+            // "GeoJSON", has no gap at the capital.)
+            && (c.c.is_lowercase() || c.c.is_uppercase())
             && a.font == c.font
             && (a.size - c.size).abs() < 0.1
             && c.bbox.x0 - a.bbox.x1 >= c.size * 0.13
@@ -306,6 +308,30 @@ mod tests {
 
     fn text(chars: &[RichChar]) -> String {
         clean_line(chars, &[], false, |_| false).iter().map(|c| c.c).collect()
+    }
+
+    /// Glyphs of `t`, 5 pt each, with `gaps` (index of the glyph, extra room before it).
+    fn set(t: &str, gaps: &[(usize, f32)]) -> Vec<RichChar> {
+        let mut x = 0.0;
+        t.chars()
+            .enumerate()
+            .map(|(i, c)| {
+                x += gaps.iter().find(|g| g.0 == i).map_or(0.0, |g| g.1);
+                let g = glyph(c, x, x + 5.0);
+                x += 5.0;
+                g
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_word_space_without_a_space_glyph_before_a_capital() {
+        // Tight justified text without space glyphs: 1.4 pt (0.14 em) between words.
+        assert_eq!(text(&set("ModelsofFlow", &[(6, 1.4), (8, 1.4)])), "Models of Flow");
+        // Names in camel case have no gap at the capital.
+        assert_eq!(text(&set("McDonald and GeoJSON", &[])), "McDonald and GeoJSON");
+        // Kerning is far narrower than a word space.
+        assert_eq!(text(&set("McDonald", &[(2, 0.3)])), "McDonald");
     }
 
     #[test]
