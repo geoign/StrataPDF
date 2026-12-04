@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn no_space_between_digit_and_kanji() {
-        let rc = |c: char, x0: f32, x1: f32| RichChar { c, bbox: crate::geom::RectF { x0, y0: 0.0, x1, y1: 8.0 }, size: 8.0, font: 0, bold: false, argb: 0 };
+        let rc = |c: char, x0: f32, x1: f32| RichChar { c, bbox: crate::geom::RectF { x0, y0: 0.0, x1, y1: 8.0 }, origin: [x0, 6.4], size: 8.0, font: 0, bold: false, argb: 0 };
         let cs = vec![rc('8', 192.3, 196.2), rc(' ', 196.2, 198.2), rc('年', 198.2, 206.2), rc('9', 208.2, 212.2)];
         let out: String = clean_line(&cs, &[], false, |_| false).iter().map(|c| c.c).collect();
         assert_eq!(out, "8年9");
@@ -301,7 +301,7 @@ mod tests {
     }
 
     fn glyph(c: char, x0: f32, x1: f32) -> RichChar {
-        RichChar { c, bbox: crate::geom::RectF { x0, y0: 0.0, x1, y1: 10.0 }, size: 10.0, font: 0, bold: false, argb: 0 }
+        RichChar { c, bbox: crate::geom::RectF { x0, y0: 0.0, x1, y1: 10.0 }, origin: [x0, 8.0], size: 10.0, font: 0, bold: false, argb: 0 }
     }
 
     fn text(chars: &[RichChar]) -> String {

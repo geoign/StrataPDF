@@ -344,7 +344,7 @@ impl PageOcr {
                             vertical: l.vertical && l.turn == 0,
                             dir: [dx, dy],
                             joined,
-                            chars: char_boxes(l).into_iter().zip(japanese_stops(&l.text)).map(|((_, bbox), c)| RichChar { c, bbox, size, font: u16::MAX, bold: false, argb: 0xff000000 }).collect(),
+                            chars: char_boxes(l).into_iter().zip(japanese_stops(&l.text)).map(|((_, bbox), c)| RichChar { c, bbox, origin: [bbox.x0, bbox.y1], size, font: u16::MAX, bold: false, argb: 0xff000000 }).collect(),
                         }
                     })
                     .collect();

@@ -31,6 +31,9 @@ fn glyph_flags() -> TextPageFlags {
 pub struct RichChar {
     pub c: char,
     pub bbox: RectF,
+    /// The glyph's origin, on its baseline (page space). Characters that have no
+    /// real baseline (OCR) carry the bottom left corner of their box.
+    pub origin: [f32; 2],
     pub size: f32,
     pub font: u16,
     pub bold: bool,
@@ -160,6 +163,7 @@ unsafe fn walk(ctx: *mut fz_context, mut b: *mut fz_stext_block, out: &mut Vec<R
                                 chars.push(RichChar {
                                     c: cc,
                                     bbox: quad_bbox(&ch.quad),
+                                    origin: [ch.origin.x, ch.origin.y],
                                     size: ch.size,
                                     font: fonts.id(ctx, ch.font),
                                     bold: (ch.flags as i32 & FZ_STEXT_BOLD) != 0,
@@ -265,14 +269,17 @@ fn split_char(c: RichChar, text: &str, horizontal: bool) -> impl Iterator<Item =
     let n = chars.len().max(1) as f32;
     chars.into_iter().enumerate().map(move |(i, ch)| {
         let mut b = c.bbox;
+        let mut origin = c.origin;
         if horizontal {
             b.x0 = c.bbox.x0 + c.bbox.width() / n * i as f32;
             b.x1 = b.x0 + c.bbox.width() / n;
+            origin[0] += b.x0 - c.bbox.x0;
         } else {
             b.y0 = c.bbox.y0 + c.bbox.height() / n * i as f32;
             b.y1 = b.y0 + c.bbox.height() / n;
+            origin[1] += b.y0 - c.bbox.y0;
         }
-        RichChar { c: ch, bbox: b, ..c }
+        RichChar { c: ch, bbox: b, origin, ..c }
     })
 }
 
@@ -463,7 +470,7 @@ mod tests {
     use super::*;
 
     fn ch(c: char, x0: f32, x1: f32) -> RichChar {
-        RichChar { c, bbox: RectF { x0, y0: 0.0, x1, y1: 10.0 }, size: 10.0, font: 0, bold: false, argb: 0 }
+        RichChar { c, bbox: RectF { x0, y0: 0.0, x1, y1: 10.0 }, origin: [x0, 8.0], size: 10.0, font: 0, bold: false, argb: 0 }
     }
 
     #[test]
@@ -482,6 +489,8 @@ mod tests {
         let parts: Vec<RichChar> = split_char(ch('f', 0.0, 9.0), "ffi", true).collect();
         assert_eq!(parts.iter().map(|c| c.c).collect::<String>(), "ffi");
         assert!((parts[1].bbox.x0 - 3.0).abs() < 1e-4 && (parts[2].bbox.x1 - 9.0).abs() < 1e-4);
+        // Each letter's origin moves with it, on the same baseline.
+        assert!((parts[1].origin[0] - 3.0).abs() < 1e-4 && parts[2].origin[1] == 8.0);
         assert_eq!(split_char(ch('f', 0.0, 9.0), "", true).count(), 0);
         // In a vertical line the letters stack.
         let stacked: Vec<RichChar> = split_char(ch('f', 0.0, 9.0), "fi", false).collect();

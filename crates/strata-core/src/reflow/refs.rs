@@ -1289,7 +1289,7 @@ mod tests {
             .map(|c| {
                 let bbox = RectF { x0: x, y0, x1: x + 4.0, y1: y0 + 8.0 };
                 x += 4.0;
-                RichChar { c, bbox, size: 8.0, font: 0, bold: false, argb: 0 }
+                RichChar { c, bbox, origin: [bbox.x0, y0 + 6.4], size: 8.0, font: 0, bold: false, argb: 0 }
             })
             .collect();
         RichLine { bbox: RectF { x0, y0, x1: x, y1: y0 + 8.0 }, vertical: false, dir: [1.0, 0.0], joined: false, chars }
@@ -1301,7 +1301,7 @@ mod tests {
         for (t, x0) in parts {
             let mut x = *x0;
             for c in t.chars() {
-                chars.push(RichChar { c, bbox: RectF { x0: x, y0, x1: x + 4.0, y1: y0 + 8.0 }, size: 8.0, font: 0, bold: false, argb: 0 });
+                chars.push(RichChar { c, bbox: RectF { x0: x, y0, x1: x + 4.0, y1: y0 + 8.0 }, origin: [x, y0 + 6.4], size: 8.0, font: 0, bold: false, argb: 0 });
                 x += 4.0;
             }
         }

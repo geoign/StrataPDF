@@ -556,7 +556,7 @@ mod tests {
     use super::*;
 
     fn chars(t: &str) -> Vec<RichChar> {
-        t.chars().enumerate().map(|(i, c)| RichChar { c, bbox: RectF { x0: i as f32 * 4.0, y0: 0.0, x1: i as f32 * 4.0 + 4.0, y1: 8.0 }, size: 8.0, font: 0, bold: false, argb: 0 }).collect()
+        t.chars().enumerate().map(|(i, c)| RichChar { c, bbox: RectF { x0: i as f32 * 4.0, y0: 0.0, x1: i as f32 * 4.0 + 4.0, y1: 8.0 }, origin: [i as f32 * 4.0, 6.4], size: 8.0, font: 0, bold: false, argb: 0 }).collect()
     }
 
     /// A line of `text` from `x0`, top `y`, size 8, four points a character.
