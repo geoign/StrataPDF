@@ -214,10 +214,11 @@ pub fn split_equation_number(latex: &str) -> (String, Option<String>) {
         let num = &s[open + 1..s.len() - 1];
         if !num.is_empty() && num.len() <= 6 && num.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') && num.chars().any(|c| c.is_ascii_digit()) {
             let mut body = s[..open].trim_end().to_string();
-            // Drop the spacing that pushed the number to the margin.
+            // Drop the spacing that pushed the number to the margin (and the plain TeX
+            // "\eqno", which the MathML conversion does not know).
             loop {
                 let before = body.len();
-                for sp in ["\\qquad", "\\quad", "\\space", "\\,", "\\;", "\\:", "~", "\\ "] {
+                for sp in ["\\qquad", "\\quad", "\\space", "\\,", "\\;", "\\:", "~", "\\ ", "\\hfill{}", "\\hfill", "\\eqno", "\\leqno"] {
                     if let Some(b) = body.strip_suffix(sp) {
                         body = b.trim_end().to_string();
                     }
@@ -318,6 +319,12 @@ mod tests {
         assert_eq!(split_equation_number("f(x)").1, None);
         let (b, n) = split_equation_number("V\\space\\space\\quad\\quad\\mathrm{(1)}");
         assert_eq!((b.as_str(), n.as_deref()), ("V", Some("1")));
+        let (b, n) = split_equation_number("d=\\int_{V}\\rho\\,dV,\\eqno(1)");
+        assert_eq!((b.as_str(), n.as_deref()), ("d=\\int_{V}\\rho\\,dV,", Some("1")));
+        let (b, n) = split_equation_number("y=x.\\hfill{}~~~~(17)");
+        assert_eq!((b.as_str(), n.as_deref()), ("y=x.", Some("17")));
+        let (b, n) = split_equation_number("y=x,\\hfill\\quad(A2)");
+        assert_eq!((b.as_str(), n.as_deref()), ("y=x,", Some("A2")));
     }
 
     #[test]
