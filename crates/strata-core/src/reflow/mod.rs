@@ -3660,7 +3660,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     row_lines.extend(t.lines.iter());
                     j += 1;
                 }
-                let rows = crate::table::grid_rows(&p.rich, region).unwrap_or_else(|| table_rows(&row_lines));
+                let rows = crate::table::grid_rows(&p.rich, &row_lines, region).unwrap_or_else(|| table_rows(&row_lines));
                 if let Some(img) = crop(region, opts.image_scale, &mut doc) {
                     doc.nodes.push(Node::Table { image: img, caption: Vec::new(), rows });
                     i = j;
@@ -3737,7 +3737,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                         row_lines.extend(t.lines.iter());
                         j += 1;
                     }
-                    let rows = region.and_then(|r| crate::table::grid_rows(&p.rich, r)).unwrap_or_else(|| table_rows(&row_lines));
+                    let rows = region.and_then(|r| crate::table::grid_rows(&p.rich, &row_lines, r)).unwrap_or_else(|| table_rows(&row_lines));
                     match region.and_then(|r| crop(r, opts.image_scale, &mut doc)) {
                         Some(img) => {
                             doc.nodes.push(Node::Table { image: img, caption, rows });
