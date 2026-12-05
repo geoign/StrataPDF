@@ -2978,6 +2978,44 @@ fn column_edges(units: &[Unit], i: usize) -> (bool, bool) {
     (top, bottom)
 }
 
+/// The width of the column a text unit stands in: that of the widest block of running
+/// text (two lines or more) above or below it that starts where it does, at the left
+/// edge of the column, leaving out blocks that reach over the column beside it (a
+/// full-width title or abstract over two columns): those that take in the running text
+/// of another column, beside the unit at its height. None without such a block, or if
+/// the block right above the unit (below it, at the top of a column) starts elsewhere:
+/// a line set in from its column (the source under a quotation, a caption under the
+/// legend of a figure) is no line of running text.
+fn column_width(units: &[Unit], i: usize) -> Option<f32> {
+    let u = &units[i];
+    // (Some lines of words: not a narrow block of labels or OCR's reading of a picture.)
+    let running = |o: &Unit| o.kind == UnitKind::Text && o.lines.len() >= 2 && o.bbox.width() >= o.size() * 8.0;
+    let beside: Vec<RectF> = units
+        .iter()
+        .enumerate()
+        .filter(|&(k, o)| k != i && running(o) && (o.bbox.x1 <= u.bbox.x0 || o.bbox.x0 >= u.bbox.x1) && o.bbox.y0 < u.bbox.y1 && o.bbox.y1 > u.bbox.y0)
+        .map(|(_, o)| o.bbox)
+        .collect();
+    // (Pieces side by side within one column, a formula beside its number, are narrow.)
+    let over_columns = |o: &RectF| beside.iter().any(|b| b.x0 >= o.x0 - 1.0 && b.x1 <= o.x1 + 1.0 && b.width() >= o.width() * 0.3);
+    let column: Vec<RectF> = units
+        .iter()
+        .enumerate()
+        .filter(|&(j, o)| j != i && running(o) && o.bbox.x0 < u.bbox.x1 && o.bbox.x1 > u.bbox.x0 && !over_columns(&o.bbox))
+        .map(|(_, o)| o.bbox)
+        .collect();
+    let aligned = |o: &RectF| (o.x0 - u.bbox.x0).abs() <= u.size() * 2.0;
+    let next = column
+        .iter()
+        .filter(|o| o.y1 <= u.bbox.y0 + 1.0)
+        .max_by(|a, b| a.y1.total_cmp(&b.y1))
+        .or_else(|| column.iter().filter(|o| o.y0 >= u.bbox.y1 - 1.0).min_by(|a, b| a.y0.total_cmp(&b.y0)))?;
+    if !aligned(next) {
+        return None;
+    }
+    column.iter().filter(|o| aligned(o)).map(|o| o.width()).reduce(f32::max)
+}
+
 /// A line set apart from another as a heading is from its text: in a font (by name,
 /// without the tag of a subset, "ABCDEF+Times-Bold") that the other line does not use
 /// for any character, or all in bold while the other is not.
@@ -4815,7 +4853,11 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     }
                     None => false,
                 };
-                let cut_at_edge = at_bottom && last_full;
+                // (A line alone at the foot of a column, against its own column: a title or
+                // an abstract over two columns is wider. Not on a scan, where OCR's lines
+                // stand one to a unit, in sizes of their own, among notes and labels.)
+                let cut_at_edge = at_bottom
+                    && (last_full || (u.lines.len() == 1 && !p.scan && column_width(&ordered, i).is_some_and(|w| u.lines[0].bbox.width() >= w * 0.8)));
                 if vertical {
                     let (top, bottom) = vertical_text_area(&ordered, body);
                     // (Its last column, the leftmost.)
@@ -5537,6 +5579,30 @@ mod tests {
         assert!(first_line_indented(&units, 0, 10.0));
         assert!(first_line_indented(&units, 1, 10.0));
         assert!(!first_line_indented(&units, 2, 10.0));
+    }
+
+    #[test]
+    fn column_under_a_full_width_abstract() {
+        let block = |x0: f32, y0: f32, n: usize, chars: usize| unit_of((0..n).map(|k| line_at(&"a".repeat(chars), x0, y0 + k as f32 * 12.0, 0)).collect());
+        // An abstract over two columns, a paragraph and a last line in the left column,
+        // running text in the right one.
+        let units = vec![block(0.0, 0.0, 3, 50), block(0.0, 50.0, 4, 24), block(0.0, 100.0, 1, 23), block(260.0, 50.0, 6, 24)];
+        assert_eq!(column_width(&units, 2), Some(240.0));
+        // Without the right column, the abstract is the widest block over the line.
+        assert_eq!(column_width(&units[..3], 2), Some(500.0));
+        // A piece beside the line within its column (a formula's other part) does not
+        // turn the column's paragraph into a block over two columns.
+        let units = vec![block(0.0, 0.0, 4, 24), block(0.0, 60.0, 1, 5), block(100.0, 55.0, 2, 5)];
+        assert_eq!(column_width(&units, 1), Some(240.0));
+        // A block that starts well inside the line (a legend in a figure over its
+        // caption) is not the line's column.
+        assert_eq!(column_width(&[block(50.0, 0.0, 4, 14), block(0.0, 60.0, 1, 12)], 1), None);
+        // Nor is a block set in like the line elsewhere in the column, when the block
+        // right above the line starts at the edge (the source under a quotation).
+        let units = vec![block(0.0, 0.0, 4, 24), block(40.0, 60.0, 3, 18), block(0.0, 100.0, 4, 24), block(40.0, 150.0, 1, 18)];
+        assert_eq!(column_width(&units, 3), None);
+        // No running text over or under the line: nothing to measure it against.
+        assert_eq!(column_width(&[block(0.0, 0.0, 1, 10)], 0), None);
     }
 
     #[test]
