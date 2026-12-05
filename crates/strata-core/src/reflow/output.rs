@@ -126,6 +126,9 @@ fn alt_text(caption: &[Span], fallback: &str) -> String {
 
 /// The cells of a table's rows (tab-separated) when the rows agree on a number of
 /// columns; a longer row folds its surplus into the last cell, a shorter one is padded.
+/// (Rows that all have the same number of cells are a grid cut at the table's own
+/// columns, `table::grid_rows`: they may be as wide as tables of analyses are. Rows of
+/// lines merely set side by side are trusted up to 12 columns.)
 fn table_cells(rows: &[String]) -> Option<Vec<Vec<String>>> {
     if rows.len() < 2 {
         return None;
@@ -134,7 +137,8 @@ fn table_cells(rows: &[String]) -> Option<Vec<Vec<String>>> {
     let mut counts: Vec<usize> = cells.iter().map(Vec::len).collect();
     counts.sort_unstable();
     let cols = counts[counts.len() / 2];
-    if cols < 2 || cols > 12 || cells.iter().filter(|c| c.len() == cols).count() * 10 < cells.len() * 7 {
+    let grid = counts[0] == counts[counts.len() - 1];
+    if cols < 2 || (cols > 12 && !grid) || cells.iter().filter(|c| c.len() == cols).count() * 10 < cells.len() * 7 {
         return None;
     }
     Some(
@@ -879,6 +883,21 @@ mod tests {
         assert!(t.starts_with("| Volcano | Depth | H2O |\n| --- | --- | --- |\n| A | 430 | 1.2 |\n"));
         assert!(t.contains("| note on the table |  |  |\n"));
         assert!(md_table(&["a\tb".to_string(), "c".to_string(), "d".to_string()]).is_none());
+    }
+
+    #[test]
+    fn wide_grids_become_tables() {
+        // 16 columns, every row with all of them (empty cells kept): a grid of the
+        // table's own columns.
+        let row = |first: &str, v: &str| std::iter::once(first.to_string()).chain((1..16).map(|k| format!("{v}{k}"))).collect::<Vec<_>>().join("\t");
+        let mut rows = vec![row("Sample", "E"), row("S1", "0."), row("S2", "1.")];
+        rows.push(["(ppm)"].into_iter().chain([""; 15]).collect::<Vec<_>>().join("\t"));
+        let t = md_table(&rows).unwrap();
+        assert!(t.starts_with("| Sample | E1 | E2 |"), "{t}");
+        assert!(t.contains("| (ppm) |  |"));
+        // Rows of lines side by side that mostly agree on so many columns: no table.
+        rows.push("note\tline".to_string());
+        assert!(md_table(&rows).is_none());
     }
 
     #[test]
