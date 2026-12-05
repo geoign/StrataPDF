@@ -102,9 +102,10 @@ fn numbers_side_by_side(cell: &str, seg: &str) -> bool {
     ends_number && starts_number
 }
 
-/// Column boundaries (x positions between columns).
+/// Column boundaries (x positions between columns): the vertical ruling lines that
+/// span most of the table, and the gutters between the text that hold no such line (a
+/// table may rule only some of its columns: after the first one, or between groups).
 fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32> {
-    // Vertical ruling lines spanning most of the table.
     let mut vx: Vec<f32> = rulings
         .iter()
         .filter(|r| r.width() < 2.5 && r.height() > region.height() * 0.5)
@@ -113,10 +114,27 @@ fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32>
         .collect();
     vx.sort_by(f32::total_cmp);
     vx.dedup_by(|a, b| (*a - *b).abs() < 3.0);
-    if !vx.is_empty() {
-        return vx;
+    // A gutter with a ruling in it (or at its edge, where a letter's box reaches over
+    // the line) is that ruling's cut.
+    let unruled: Vec<f32> = gutters(rows, region).into_iter().filter(|&(a, b)| !vx.iter().any(|x| *x > a - 3.0 && *x < b + 3.0)).map(|(a, b)| (a + b) * 0.5).collect();
+    // The others are cuts too, unless most of the ruled cells hold none: a table that
+    // rules most of its columns apart rules all of them, and a gap there without a
+    // ruling lies inside a cell (a value and its unit set apart). (The ruled cells: the
+    // spans between the rulings that have text on both sides.)
+    let (lo, hi) = rows.iter().flatten().fold((f32::MAX, f32::MIN), |(lo, hi), s| (lo.min(s.rect.x0), hi.max(s.rect.x1)));
+    let inner: Vec<f32> = vx.iter().copied().filter(|x| *x > lo && *x < hi).collect();
+    let split = (0..=inner.len()).filter(|&k| unruled.iter().any(|g| (k == 0 || *g > inner[k - 1]) && (k == inner.len() || *g < inner[k]))).count();
+    let mut cuts = vx;
+    if split * 2 >= inner.len() + 1 {
+        cuts.extend(unruled);
+        cuts.sort_by(f32::total_cmp);
     }
-    // Otherwise: x ranges covered by text in few rows are gutters. Spanning
+    cuts
+}
+
+/// The gutters between columns (x ranges, left to right).
+fn gutters(rows: &[Vec<&Seg>], region: RectF) -> Vec<(f32, f32)> {
+    // x ranges covered by text in few rows are gutters. Spanning
     // cells (headers) cover gutters in one or two rows only, so a small share
     // of rows is tolerated.
     // (A row of one segment wider than half the table, a title or a note under
@@ -157,7 +175,7 @@ fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32>
             }
             // Gutters must be wider than a thin space.
             if i - start >= 3 {
-                cuts.push(x0 as f32 + (start + i) as f32 * 0.5);
+                cuts.push((x0 as f32 + start as f32, x0 as f32 + i as f32));
             }
         } else {
             i += 1;
@@ -931,6 +949,61 @@ mod tests {
         segs.insert(2, seg(120.0, 10.0, 140.0, "Type"));
         let (t, _) = build_grid(segs, region(), &[], TableSource::TextLayer);
         assert_eq!(t.rows[0], vec!["Gear Sample", "Type", "Depth"]);
+    }
+
+    fn vrule(x: f32) -> RectF {
+        RectF { x0: x - 0.25, y0: 5.0, x1: x + 0.25, y1: 195.0 }
+    }
+
+    #[test]
+    fn a_ruling_after_the_first_column_only() {
+        // The labels ruled off from the values, the values' columns apart by gutters
+        // alone: all four columns (not the labels and one column of crowded values).
+        let mut segs = vec![seg(10.0, 10.0, 60.0, "Sample"), seg(110.0, 10.0, 140.0, "SiO2"), seg(170.0, 10.0, 200.0, "TiO2"), seg(230.0, 10.0, 260.0, "MgO")];
+        for (k, y) in [30.0, 50.0, 70.0].into_iter().enumerate() {
+            // (The labels' boxes reach over the ruling's line.)
+            segs.push(seg(10.0, y, 90.5, &format!("Sample S{k}")));
+            segs.push(seg(110.0, y, 135.0, "50.1"));
+            segs.push(seg(170.0, y, 190.0, "1.2"));
+            segs.push(seg(230.0, y, 250.0, "6.3"));
+        }
+        let (t, stats) = build_grid(segs, region(), &[vrule(90.0)], TableSource::TextLayer);
+        assert_eq!(t.rows[0], vec!["Sample", "SiO2", "TiO2", "MgO"]);
+        assert_eq!(t.rows[1], vec!["Sample S0", "50.1", "1.2", "6.3"]);
+        assert!(!stats.doubtful(), "{stats:?}");
+    }
+
+    #[test]
+    fn rulings_between_groups_of_columns() {
+        // Rulings after the labels, between two groups of two columns and before the
+        // notes: half of the ruled cells hold two columns.
+        let mut segs = vec![seg(10.0, 10.0, 35.0, "Site"), seg(55.0, 10.0, 75.0, "Fe"), seg(90.0, 10.0, 110.0, "Mg"), seg(135.0, 10.0, 155.0, "Fe"), seg(170.0, 10.0, 190.0, "Mg"), seg(215.0, 10.0, 240.0, "Note")];
+        for (k, y) in [30.0, 50.0, 70.0].into_iter().enumerate() {
+            segs.push(seg(10.0, y, 35.0, &format!("S{k}")));
+            for x in [55.0, 90.0, 135.0, 170.0] {
+                segs.push(seg(x, y, x + 20.0, "0.12"));
+            }
+            segs.push(seg(215.0, y, 260.0, "cored"));
+        }
+        let t = build_table(segs, region(), &[vrule(45.0), vrule(125.0), vrule(205.0)], TableSource::TextLayer);
+        assert_eq!(t.rows[0], vec!["Site", "Fe", "Mg", "Fe", "Mg", "Note"]);
+        assert_eq!(t.rows[3], vec!["S2", "0.12", "0.12", "0.12", "0.12", "cored"]);
+    }
+
+    #[test]
+    fn a_fully_ruled_table_keeps_its_cells() {
+        // Every column ruled; a value and its unit set apart in each cell of the middle
+        // column: one cell, not two columns.
+        let mut segs = vec![seg(10.0, 10.0, 60.0, "Name"), seg(100.0, 10.0, 130.0, "Depth"), seg(210.0, 10.0, 250.0, "Note")];
+        for (k, y) in [30.0, 50.0, 70.0].into_iter().enumerate() {
+            segs.push(seg(10.0, y, 50.0, &format!("Core {k}")));
+            segs.push(seg(100.0, y, 120.0, "12.5"));
+            segs.push(seg(165.0, y, 180.0, "km"));
+            segs.push(seg(210.0, y, 250.0, "cored"));
+        }
+        let t = build_table(segs, region(), &[vrule(80.0), vrule(190.0)], TableSource::TextLayer);
+        assert_eq!(t.rows[0], vec!["Name", "Depth", "Note"]);
+        assert_eq!(t.rows[1], vec!["Core 0", "12.5 km", "cored"]);
     }
 
     #[test]
