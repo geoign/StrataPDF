@@ -69,6 +69,21 @@ fn drawn_soft_hyphen(before: Option<&RichChar>, shy: &RichChar, after: Option<&R
     a.c.is_alphanumeric() && b.c.is_alphanumeric() && w > shy.size * 0.1 && (b.bbox.x0 - shy.bbox.x1).abs() < w * 0.3
 }
 
+/// The characters of a horizontal line without its ruby (furigana): kana in small type
+/// above the base text. `None` when the line has none.
+pub(super) fn without_ruby(chars: &[RichChar]) -> Option<Vec<RichChar>> {
+    let mut sizes: Vec<f32> = chars.iter().filter(|c| !c.c.is_whitespace()).map(|c| c.size).collect();
+    sizes.sort_by(f32::total_cmp);
+    let med = sizes.get(sizes.len() / 2).copied().unwrap_or(0.0);
+    let base_mid = {
+        let mut mids: Vec<f32> = chars.iter().filter(|c| c.size >= med * 0.9 && !c.c.is_whitespace()).map(|c| (c.bbox.y0 + c.bbox.y1) / 2.0).collect();
+        mids.sort_by(f32::total_cmp);
+        mids.get(mids.len() / 2).copied().unwrap_or(0.0)
+    };
+    let ruby = |c: &RichChar| matches!(c.c as u32, 0x3040..=0x30FF) && c.size < med * 0.7 && (c.bbox.y0 + c.bbox.y1) / 2.0 < base_mid - med * 0.3;
+    chars.iter().any(ruby).then(|| chars.iter().filter(|c| !ruby(c)).copied().collect())
+}
+
 /// Clean the characters of one line (horizontal text).
 /// Signs that take a word space on both sides in prose.
 const RELATIONS: [char; 9] = ['≤', '≥', '<', '>', '=', '±', '×', '→', '≈'];
@@ -79,16 +94,6 @@ pub(super) fn clean_line(chars: &[RichChar], fonts: &[FontInfo], scan: bool, mat
     let letter_spaced = unspaced.is_some();
     let chars: &[RichChar] = unspaced.as_deref().unwrap_or(chars);
     let font_name = |c: &RichChar| fonts.get(c.font as usize).map(|f| f.name.as_str()).unwrap_or("");
-    // Ruby (furigana): kana in small type above the base text of the line.
-    let mut sizes: Vec<f32> = chars.iter().filter(|c| !c.c.is_whitespace()).map(|c| c.size).collect();
-    sizes.sort_by(f32::total_cmp);
-    let med = sizes.get(sizes.len() / 2).copied().unwrap_or(0.0);
-    let base_mid = {
-        let mut mids: Vec<f32> = chars.iter().filter(|c| c.size >= med * 0.9 && !c.c.is_whitespace()).map(|c| (c.bbox.y0 + c.bbox.y1) / 2.0).collect();
-        mids.sort_by(f32::total_cmp);
-        mids.get(mids.len() / 2).copied().unwrap_or(0.0)
-    };
-    let ruby = |c: &RichChar| matches!(c.c as u32, 0x3040..=0x30FF) && c.size < med * 0.7 && (c.bbox.y0 + c.bbox.y1) / 2.0 < base_mid - med * 0.3;
     // Text set without space glyphs, words apart by a small gap only: the letter
     // spacing is the median gap between glyphs, and a gap clearly wider is a
     // word space ("significantlyto", "arc,Japan,and").
@@ -118,9 +123,6 @@ pub(super) fn clean_line(chars: &[RichChar], fonts: &[FontInfo], scan: bool, mat
     let mut out: Vec<RichChar> = Vec::with_capacity(chars.len());
     for (i, c) in chars.iter().enumerate() {
         let mut c = *c;
-        if ruby(&c) {
-            continue;
-        }
         if c.c == '\u{AD}' && drawn_soft_hyphen(out.last(), &c, chars.get(i + 1)) {
             c.c = '-';
         }
@@ -171,10 +173,20 @@ pub(super) fn clean_line(chars: &[RichChar], fonts: &[FontInfo], scan: bool, mat
             }
             // The font change between a digit and a Japanese character read as a
             // space ("2018 年9 月12 日"): no gap, no space.
-            // (Japanese prose sets no space after a number: "1960 年" is never meant.)
+            // (Japanese prose sets no space after a number: "1960 年" is never meant.
+            // A section number at the start of the line keeps the space before its
+            // title, "3-1 岩相", set wider than a font change's and not before a
+            // counter: a line of justified text may open with "1960 年代" set as wide.)
+            const COUNTERS: &str = "年月日時分秒個回名人本枚点号巻頁倍割度万億千百週歳才件種例代カヶヵ";
+            let numbered_title = |a: &RichChar, b: &RichChar| {
+                chars[..i].iter().all(|c| c.c.is_ascii_digit() || matches!(c.c, '.' | '-' | ' '))
+                    && b.bbox.x0 - a.bbox.x1 >= a.size.max(b.size) * 0.4
+                    && matches!(b.c, '\u{4E00}'..='\u{9FFF}' | '\u{30A1}'..='\u{30FA}')
+                    && !COUNTERS.contains(b.c)
+            };
             if let (Some(a), Some(b)) = (out.last(), chars.get(i + 1))
                 && !scan
-                && ((a.c.is_ascii_digit() && super::is_cjk(b.c))
+                && ((a.c.is_ascii_digit() && super::is_cjk(b.c) && !numbered_title(a, b))
                     || (((a.c.is_ascii_alphabetic() && super::is_cjk(b.c)) || (super::is_cjk(a.c) && b.c.is_ascii_alphanumeric())) && b.bbox.x0 - a.bbox.x1 < a.size.max(b.size) * 0.3))
             {
                 continue;
@@ -303,6 +315,37 @@ mod tests {
         let cs = vec![rc('8', 192.3, 196.2), rc(' ', 196.2, 198.2), rc('年', 198.2, 206.2), rc('9', 208.2, 212.2)];
         let out: String = clean_line(&cs, &[], false, |_| false).iter().map(|c| c.c).collect();
         assert_eq!(out, "8年9");
+        // A section number at the line start keeps a wide space before its title ...
+        let line = |s: &str, gap: f32| {
+            let mut x = 0.0;
+            let mut v = Vec::new();
+            for c in s.chars() {
+                let w = if c.is_ascii() { 4.0 } else { 8.0 };
+                let w = if c == ' ' { gap } else { w };
+                v.push(rc(c, x, x + w));
+                x += w;
+            }
+            clean_line(&v, &[], false, |_| false).iter().map(|c| c.c).collect::<String>()
+        };
+        assert_eq!(line("3-1 岩相", 4.0), "3-1 岩相");
+        assert_eq!(line("2 方法", 4.0), "2 方法");
+        // ... not a narrow one, not before a counter, not inside the line.
+        assert_eq!(line("3-1 岩相", 2.0), "3-1岩相");
+        assert_eq!(line("1960 年代", 6.0), "1960年代");
+        assert_eq!(line("13 日に", 4.0), "13日に");
+        assert_eq!(line("図 1 方法", 4.0), "図 1方法");
+    }
+
+    #[test]
+    fn ruby_above_a_line() {
+        let rc = |c: char, x0: f32, y0: f32, size: f32| RichChar { c, bbox: crate::geom::RectF { x0, y0, x1: x0 + size, y1: y0 + size }, origin: [x0, y0 + size * 0.88], size, font: 0, bold: false, argb: 0 };
+        let base = vec![rc('漢', 0.0, 10.0, 10.0), rc('字', 10.0, 10.0, 10.0), rc('の', 20.0, 10.0, 10.0), rc('例', 30.0, 10.0, 10.0)];
+        assert!(without_ruby(&base).is_none());
+        let mut with = base.clone();
+        with.insert(1, rc('か', 2.0, 4.0, 5.0));
+        with.insert(2, rc('ん', 7.0, 4.0, 5.0));
+        let kept: String = without_ruby(&with).unwrap().iter().map(|c| c.c).collect();
+        assert_eq!(kept, "漢字の例");
     }
 
     #[test]

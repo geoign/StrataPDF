@@ -1539,7 +1539,17 @@ fn page_units(p: &PageData, body: f32, repeated: &HashMap<String, usize>, n_page
                         let _ = vertical;
                         true
                     })
-                    .map(|(l, c)| (l.clone(), c))
+                    .map(|(l, c)| {
+                        let mut l = l.clone();
+                        // Ruby set above the text of a horizontal line goes too (unless kept).
+                        if opts.drop_ruby
+                            && !l.vertical
+                            && let Some(chars) = chars::without_ruby(&l.chars)
+                        {
+                            l.chars = chars;
+                        }
+                        (l, c)
+                    })
                     .collect();
                 // Split where the layout role or region changes (the extractor's blocks
                 // can run from one paragraph or reference entry into the next); lines
@@ -2056,6 +2066,20 @@ fn numbered_heading_depth(t: &str) -> Option<u8> {
         y.len() == 4 && title[4..].trim_start().chars().next().is_some_and(is_cjk)
     };
     (saw_digit && ((rest.starts_with(char::is_whitespace) && (title.chars().next().is_some_and(|c| c.is_alphabetic()) || (year_title && first_digits <= 2))) || cjk_title)).then_some(depth)
+}
+
+/// The first character of the title after a section number: the next word after a
+/// space ("3.1.3 NW Palawan…"), or what follows the number without one in a Japanese
+/// title ("2.1伊豆大島の地質", "2.1A火口噴出物"); none for a quantity ("2.1以上の…").
+fn numbered_title_opening(t: &str) -> Option<char> {
+    let t = t.trim_start();
+    let first = t.split_whitespace().next()?;
+    let glued = first.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if glued.len() < first.len() && !glued.is_empty() && (glued.starts_with(is_cjk) || (glued.starts_with(|c: char| c.is_ascii_uppercase()) && glued.chars().take(4).any(is_cjk))) {
+        const NOT_TITLES: [&str; 11] = ["以上", "以下", "以内", "以降", "以前", "未満", "程度", "前後", "付近", "倍", "万"];
+        return glued.chars().next().filter(|_| !NOT_TITLES.iter().any(|w| glued.starts_with(w)));
+    }
+    t.split_whitespace().nth(1).and_then(|w| w.chars().next())
 }
 
 /// A Japanese title, perhaps opening with a symbol in Latin capitals ("A火口とその噴出物").
@@ -4494,7 +4518,7 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                 && text.chars().count() <= 100
                 // The title after the number opens with a capital or a CJK character
                 // ("5.6 and greater…" is running text).
-                && text.trim_start().split_whitespace().nth(1).and_then(|w| w.chars().next()).is_some_and(|c| c.is_uppercase() || is_cjk(c))
+                && numbered_title_opening(&text).is_some_and(|c| c.is_uppercase() || is_cjk(c))
                 && !text.trim_end().ends_with(['.', ',', ';', ':'])
             {
                 // "3.1.3 NW Palawan–Mindoro…": numbering of two levels or more marks a
@@ -5246,6 +5270,18 @@ mod tests {
         assert_eq!(heading_number("I.はじめに"), Some(1));
         assert_eq!(heading_number("IV．考察"), Some(1));
         assert!(dates_line("(Received July 13,1992; Revised June 17, 1993)"));
+    }
+
+    #[test]
+    fn title_after_a_section_number() {
+        assert_eq!(numbered_title_opening("3.1.3 NW Palawan"), Some('N'));
+        assert_eq!(numbered_title_opening("5.6 and greater"), Some('a'));
+        assert_eq!(numbered_title_opening("2.1 伊豆大島の地質"), Some('伊'));
+        // Without a space between the number and a Japanese title.
+        assert_eq!(numbered_title_opening("2.1伊豆大島の地質"), Some('伊'));
+        assert_eq!(numbered_title_opening("2.1A火口噴出物"), Some('A'));
+        assert_eq!(numbered_title_opening("2.1以上の値を示す"), None);
+        assert_eq!(numbered_title_opening("3.2"), None);
     }
 
     #[test]
