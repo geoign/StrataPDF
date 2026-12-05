@@ -1100,8 +1100,10 @@ fn split_paragraphs(units: Vec<Unit>, body: f32) -> Vec<Unit> {
             out.push(u);
             continue;
         }
-        // The usual left edge: the most common start of the unit's lines.
-        let mut starts: Vec<f32> = u.lines.iter().map(|l| l.bbox.x0).collect();
+        // The usual left edge: the most common start of the unit's lines, from their first
+        // ink (a Japanese paragraph is indented by an ideographic space whose glyph box
+        // starts at the edge).
+        let mut starts: Vec<f32> = u.lines.iter().map(|l| ink_box(l).x0).collect();
         starts.sort_by(f32::total_cmp);
         let edge = starts
             .iter()
@@ -1112,8 +1114,12 @@ fn split_paragraphs(units: Vec<Unit>, body: f32) -> Vec<Unit> {
         let mut cuts: Vec<usize> = Vec::new();
         for k in 1..u.lines.len() {
             let (prev, l) = (&u.lines[k - 1], &u.lines[k]);
-            let short = prev.bbox.x1 < right - body * 1.5 && ends_sentence(&prev.text());
-            let indented = l.bbox.x0 - edge > body * 0.6 && l.bbox.x0 - edge < body * 4.0;
+            let x0 = ink_box(l).x0;
+            let indented = x0 - edge > body * 0.6 && x0 - edge < body * 4.0;
+            // An indent typed as a blank (an ideographic space before the first ink, in a
+            // box at the edge) opens a paragraph even after a sentence that filled its line.
+            let typed = indented && l.bbox.x0 - edge < body * 0.3;
+            let short = (prev.bbox.x1 < right - body * 1.5 || typed) && ends_sentence(&prev.text());
             let below = l.bbox.y0 >= prev.bbox.y0 + prev.bbox.height() * 0.5;
             if short && indented && below {
                 cuts.push(k);
@@ -3074,10 +3080,13 @@ fn closing_heading_line(u: &Unit, fonts: &[FontInfo], body: f32) -> Option<usize
 fn first_line_indented(units: &[Unit], i: usize, body: f32) -> bool {
     let u = &units[i];
     let Some(first) = u.lines.first() else { return false };
+    // (From the first ink: an ideographic space indenting a Japanese paragraph has a
+    // glyph box at the edge.)
+    let x = ink_box(first).x0;
     if u.lines.len() >= 2 {
-        return first.bbox.x0 - u.bbox.x0 > body * 0.6;
+        let edge = u.lines.iter().map(|l| ink_box(l).x0).fold(f32::INFINITY, f32::min);
+        return x - edge > body * 0.6;
     }
-    let x = first.bbox.x0;
     let size = u.size();
     // Paragraphs of the column: in the same type, starting at most a few ems left of
     // the line and reaching well right of it.
@@ -3085,7 +3094,7 @@ fn first_line_indented(units: &[Unit], i: usize, body: f32) -> bool {
         .iter()
         .enumerate()
         .filter(|(j, o)| *j != i && o.kind == UnitKind::Text && o.lines.len() >= 2 && (o.size() - size).abs() <= size * 0.1 && o.bbox.x0 <= x + body * 0.3 && o.bbox.x0 >= x - body * 4.0 && o.bbox.x1 > x + body * 4.0)
-        .flat_map(|(_, o)| o.lines.iter().map(|l| l.bbox.x0))
+        .flat_map(|(_, o)| o.lines.iter().map(ink_box).map(|b| b.x0))
         .collect();
     let edge = starts.iter().copied().max_by_key(|&s| starts.iter().filter(|&&t| (t - s).abs() < body * 0.3).count());
     edge.is_some_and(|e| x - e > body * 0.6 && x - e < body * 4.0)
@@ -5579,6 +5588,41 @@ mod tests {
         assert!(first_line_indented(&units, 0, 10.0));
         assert!(first_line_indented(&units, 1, 10.0));
         assert!(!first_line_indented(&units, 2, 10.0));
+        // A Japanese paragraph indented by an ideographic space (extracted as a space
+        // whose glyph box starts at the edge): indented by its first ink.
+        let ja = unit_of(vec![line_at(" 段落の最初の行である", 0.0, 0.0, 0), line_at("次の行が続く。", 0.0, 12.0, 0)]);
+        assert!(first_line_indented(&[ja], 0, 10.0));
+    }
+
+    #[test]
+    fn japanese_paragraphs_run_together() {
+        // The second paragraph opens with an ideographic space at the left edge.
+        let u = unit_of(vec![
+            line_at("これは最初の段落の文で", 0.0, 0.0, 0),
+            line_at("ある。", 0.0, 12.0, 0),
+            line_at(" 次の段落はここから始", 0.0, 24.0, 0),
+            line_at("まり、続く。", 0.0, 36.0, 0),
+        ]);
+        let parts = split_paragraphs(vec![u], 10.0);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].lines.len(), 2);
+        // Even after a sentence that filled its line.
+        let u = unit_of(vec![
+            line_at("これは最初の段落の文で", 0.0, 0.0, 0),
+            line_at("あり、ここで終わった。", 0.0, 12.0, 0),
+            line_at(" 次の段落はここから始", 0.0, 24.0, 0),
+            line_at("まり、続く。", 0.0, 36.0, 0),
+        ]);
+        assert_eq!(split_paragraphs(vec![u], 10.0).len(), 2);
+        // A line set in without a typed blank still needs the line before it to stop short
+        // (a quotation or an equation set in from the edge).
+        let u = unit_of(vec![
+            line_at("これは最初の段落の文で", 0.0, 0.0, 0),
+            line_at("あり、ここで終わった。", 0.0, 12.0, 0),
+            line_at("次の段落はここから始", 10.0, 24.0, 0),
+            line_at("まり、続く。", 0.0, 36.0, 0),
+        ]);
+        assert_eq!(split_paragraphs(vec![u], 10.0).len(), 1);
     }
 
     #[test]
