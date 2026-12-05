@@ -91,7 +91,7 @@ fn base_forms(w: &str) -> Vec<String> {
 }
 
 /// American spellings of a British one ("colour", "centre", "characterised").
-fn american(w: &str) -> Vec<String> {
+pub(crate) fn american(w: &str) -> Vec<String> {
     const ENDINGS: [(&str, &str); 10] = [
         ("our", "or"),
         ("ours", "ors"),
@@ -113,7 +113,7 @@ fn american(w: &str) -> Vec<String> {
     out
 }
 
-fn known1(w: &str) -> bool {
+pub(crate) fn known1(w: &str) -> bool {
     let lex = lexicon();
     lex.contains(w) || base_forms(w).iter().any(|b| lex.contains(b.as_str()))
 }
