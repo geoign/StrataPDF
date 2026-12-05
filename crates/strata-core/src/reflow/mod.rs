@@ -129,40 +129,6 @@ pub struct ReflowDoc {
 }
 
 impl ReflowDoc {
-    /// Which of `images` the nodes still show: figures dropped as decoration and
-    /// formulas turned into LaTeX leave theirs unused, and an export need not write them.
-    pub fn used_images(&self) -> Vec<bool> {
-        let mut used = vec![false; self.images.len()];
-        let mut mark = |i: usize| {
-            if let Some(u) = used.get_mut(i) {
-                *u = true;
-            }
-        };
-        for n in &self.nodes {
-            match n {
-                Node::Figure { image, .. } | Node::Table { image, .. } | Node::PageImage { image, .. } => mark(*image),
-                // (The HTML falls back to the image when the LaTeX does not render.)
-                Node::Formula { image, latex, .. } => {
-                    if latex.as_deref().and_then(output::latex_to_mathml).is_none() {
-                        mark(*image);
-                    }
-                }
-                Node::Html { html, .. } => {
-                    for (i, _) in html.match_indices("strata-img:") {
-                        let digits: String = html[i + "strata-img:".len()..].chars().take_while(char::is_ascii_digit).collect();
-                        if let Ok(k) = digits.parse::<usize>() {
-                            mark(k);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        used
-    }
-}
-
-impl ReflowDoc {
     fn fill_anchors(&mut self, a: (u32, f32)) {
         while self.anchors.len() < self.nodes.len() {
             self.anchors.push(a);
@@ -4933,8 +4899,10 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             continue;
         }
         let Some(j) = (0..i).rev().find(|&j| !matches!(doc.nodes[j], Node::PageStart { .. })) else { continue };
-        if let Node::Formula { number, .. } = &mut doc.nodes[j]
+        // (Not a second number for LaTeX that has its own "\tag".)
+        if let Node::Formula { number, latex, .. } = &mut doc.nodes[j]
             && number.is_none()
+            && !latex.as_deref().is_some_and(|l| l.contains("\\tag"))
         {
             *number = Some(inner.to_string());
             doc.nodes[i] = Node::Paragraph { spans: Vec::new() };

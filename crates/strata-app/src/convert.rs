@@ -8,6 +8,7 @@
 //! Messages are ASCII English so that a console or a pipe in any code page
 //! shows them; file names keep their own characters.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -474,27 +475,46 @@ fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<
         }
         targets.push((*f, path));
     }
-    let needs_files = targets.iter().any(|(f, _)| *f == Format::Md || !a.html_embed);
-    let used = d.used_images();
-    if needs_files && used.iter().any(|u| *u) {
+    // The images each written file shows: those linked into the files folder are written
+    // (the formats differ: a formula is LaTeX in Markdown, its image in HTML where the
+    // LaTeX cannot become MathML).
+    let linked: RefCell<HashSet<String>> = RefCell::default();
+    let shown: RefCell<HashSet<String>> = RefCell::default();
+    let link = |im: &ReflowImage| {
+        linked.borrow_mut().insert(im.id.clone());
+        shown.borrow_mut().insert(im.id.clone());
+        rel(im)
+    };
+    let embed = |im: &ReflowImage| {
+        shown.borrow_mut().insert(im.id.clone());
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&im.png))
+    };
+    let texts: Vec<(PathBuf, String)> = targets
+        .into_iter()
+        .map(|(f, path)| {
+            let text = match f {
+                Format::Md => output::to_markdown(&d, &link),
+                Format::Html if a.html_embed => html(&d, a, &embed),
+                Format::Html => html(&d, a, &link),
+            };
+            (path, text)
+        })
+        .collect();
+    let linked = linked.into_inner();
+    if !linked.is_empty() {
         let images = dir.join(&files_name);
         std::fs::create_dir_all(&images).map_err(|e| format!("{}: {e}", images.display()))?;
-        for (im, _) in d.images.iter().zip(&used).filter(|(_, u)| **u) {
+        for im in d.images.iter().filter(|im| linked.contains(&im.id)) {
             std::fs::write(images.join(&im.id), &im.png).map_err(|e| format!("{}: {e}", images.display()))?;
         }
     }
     let mut stdout = std::io::stdout().lock();
-    for (f, path) in targets {
-        let text = match f {
-            Format::Md => output::to_markdown(&d, &rel),
-            Format::Html if a.html_embed => html(&d, a, &|im| format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&im.png))),
-            Format::Html => html(&d, a, &rel),
-        };
+    for (path, text) in texts {
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
         let _ = writeln!(stdout, "{}", path.display());
     }
     if !a.quiet {
-        eprintln!("  done in {:.1} s: {} blocks, {} images{}", t.elapsed().as_secs_f32(), d.nodes.len(), used.iter().filter(|u| **u).count(), if d.vertical { ", vertical text" } else { "" });
+        eprintln!("  done in {:.1} s: {} blocks, {} images{}", t.elapsed().as_secs_f32(), d.nodes.len(), shown.borrow().len(), if d.vertical { ", vertical text" } else { "" });
     }
     Ok(())
 }

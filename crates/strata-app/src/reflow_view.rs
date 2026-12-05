@@ -448,14 +448,19 @@ impl ReflowPane {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
         let dir_name = format!("{stem}_files");
         let dir = path.with_file_name(&dir_name);
-        let used = d.used_images();
-        if used.iter().any(|u| *u) {
+        // Only the images the Markdown links to (a formula it writes as LaTeX needs none).
+        let linked: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+        let md = output::to_markdown(d, &|im| {
+            linked.borrow_mut().insert(im.id.clone());
+            output::image_link(&dir_name, &im.id)
+        });
+        let linked = linked.into_inner();
+        if !linked.is_empty() {
             std::fs::create_dir_all(&dir)?;
-            for (im, _) in d.images.iter().zip(&used).filter(|(_, u)| **u) {
+            for im in d.images.iter().filter(|im| linked.contains(&im.id)) {
                 std::fs::write(dir.join(&im.id), &im.png)?;
             }
         }
-        let md = output::to_markdown(d, &|im| output::image_link(&dir_name, &im.id));
         std::fs::write(path, md)
     }
 

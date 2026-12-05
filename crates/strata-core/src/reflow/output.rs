@@ -57,8 +57,13 @@ pub fn image_link(dir_name: &str, id: &str) -> String {
 /// because readers with strikethrough and math take "~10 km … ~20 km" and
 /// "$5 and $10" for markup.
 fn esc_md(s: &str) -> String {
+    esc_md_in(s, s.contains("]("))
+}
+
+/// [`esc_md`] for a piece of a paragraph: `linkish` when the paragraph's text has "](",
+/// which the pieces may meet at their ends ("[Note]" + "(see text)").
+fn esc_md_in(s: &str, linkish: bool) -> String {
     let mut o = String::with_capacity(s.len());
-    let linkish = s.contains("](");
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         match c {
@@ -279,6 +284,8 @@ fn md_punct(c: char) -> bool {
 
 pub fn spans_md(spans: &[Span]) -> String {
     let mut o = String::new();
+    // Brackets are escaped wherever the text could form a link, across spans too.
+    let linkish = spans.iter().map(|s| s.text.as_str()).collect::<String>().contains("](");
     let mut i = 0;
     while i < spans.len() {
         let s = &spans[i];
@@ -308,7 +315,7 @@ pub fn spans_md(spans: &[Span]) -> String {
         {
             j += 1;
         }
-        md_run(&mut o, &spans[i..j], spans.get(j));
+        md_run(&mut o, &spans[i..j], spans.get(j), linkish);
         i = j;
     }
     o
@@ -318,7 +325,7 @@ pub fn spans_md(spans: &[Span]) -> String {
 /// the run. Spaces at both ends go outside the markers, and so does punctuation (or a
 /// superscript, subscript or code) where a marker next to it would not open or close
 /// because the text on its other side is a letter or another marker.
-fn md_run(o: &mut String, run: &[Span], next: Option<&Span>) {
+fn md_run(o: &mut String, run: &[Span], next: Option<&Span>, linkish: bool) {
     let atoms: Vec<(char, usize)> = run.iter().enumerate().flat_map(|(k, s)| s.text.chars().map(move |c| (c, k))).collect();
     let wrapped = |k: usize| run[k].style.sup || run[k].style.sub || run[k].style.mono;
     let punct = |x: &(char, usize)| md_punct(x.0) || wrapped(x.1);
@@ -356,9 +363,9 @@ fn md_run(o: &mut String, run: &[Span], next: Option<&Span>) {
             (a, b) = (a0, b0);
         }
     }
-    md_chunks(o, &atoms[..a], run, marks);
+    md_chunks(o, &atoms[..a], run, marks, linkish);
     let mut t = String::new();
-    md_chunks(&mut t, &atoms[a..b], run, marks && !emph);
+    md_chunks(&mut t, &atoms[a..b], run, marks && !emph, linkish);
     if emph {
         if run[0].style.italic {
             t = format!("*{t}*");
@@ -375,14 +382,14 @@ fn md_run(o: &mut String, run: &[Span], next: Option<&Span>) {
         t = format!("[{t}]({})", l.replace(' ', "%20").replace('(', "%28").replace(')', "%29"));
     }
     o.push_str(&t);
-    md_chunks(o, &atoms[b..], run, marks);
+    md_chunks(o, &atoms[b..], run, marks, linkish);
 }
 
 /// The characters `atoms` (each with the index of its span in `run`) as Markdown: escaped,
 /// code in backticks, superscripts and subscripts in tags. With `marks`, superscripts and
 /// subscripts left outside the run's markers carry the emphasis inside their tags, where
 /// a marker always opens and closes ("<sub>**Obs**</sub>").
-fn md_chunks(o: &mut String, atoms: &[(char, usize)], run: &[Span], marks: bool) {
+fn md_chunks(o: &mut String, atoms: &[(char, usize)], run: &[Span], marks: bool, linkish: bool) {
     let mut i = 0;
     while i < atoms.len() {
         let k = atoms[i].1;
@@ -401,9 +408,9 @@ fn md_chunks(o: &mut String, atoms: &[(char, usize)], run: &[Span], marks: bool)
         let mut t = if st.mono && core.chars().any(char::is_alphanumeric) {
             let start = core.find(|c: char| !(opening_punct(c) || c.is_whitespace())).unwrap_or(core.len());
             let (open, inner) = core.split_at(start);
-            format!("{}`{}`", esc_md(open), inner.replace('`', "'"))
+            format!("{}`{}`", esc_md_in(open, linkish), inner.replace('`', "'"))
         } else {
-            esc_md(core)
+            esc_md_in(core, linkish)
         };
         if marks && (st.sup || st.sub) && core.chars().any(char::is_alphanumeric) {
             if st.italic {
@@ -437,6 +444,11 @@ fn japanese(doc: &ReflowDoc) -> bool {
 }
 
 /// The note above a page shown as an image, in the document's language.
+/// The label of a table's text under its image, in the document's language.
+fn table_text_label(ja: bool) -> &'static str {
+    if ja { "表のテキスト" } else { "Table text" }
+}
+
 fn page_note(reason: &str, ja: bool) -> String {
     const SIDEWAYS: &str = "横向きに組まれたページ（表・図）";
     if ja {
@@ -494,7 +506,7 @@ pub fn to_markdown(doc: &ReflowDoc, image_path: &dyn Fn(&ReflowImage) -> String)
                 match md_table(rows) {
                     Some(t) => o.push_str(&t),
                     None if !rows.is_empty() => {
-                        o.push_str("<details><summary>表のテキスト</summary>\n\n```text\n");
+                        o.push_str(&format!("<details><summary>{}</summary>\n\n```text\n", table_text_label(ja)));
                         for r in rows {
                             o.push_str(&fallback_row(r));
                             o.push('\n');
@@ -511,8 +523,9 @@ pub fn to_markdown(doc: &ReflowDoc, image_path: &dyn Fn(&ReflowImage) -> String)
             }
             Node::Formula { image, text, latex, number } => match latex {
                 Some(l) => match number {
-                    Some(n) => o.push_str(&format!("$$\n{l} \\tag{{{n}}}\n$$\n\n")),
-                    None => o.push_str(&format!("$$\n{l}\n$$\n\n")),
+                    // (LaTeX with a "\tag" of its own gets no second one.)
+                    Some(n) if !l.contains("\\tag") => o.push_str(&format!("$$\n{l} \\tag{{{n}}}\n$$\n\n")),
+                    _ => o.push_str(&format!("$$\n{l}\n$$\n\n")),
                 },
                 None => o.push_str(&format!("![{}]({})\n\n", text.replace(['[', ']', '\n'], " ").trim(), image_path(&doc.images[*image]))),
             },
@@ -708,7 +721,7 @@ pub fn to_html(doc: &ReflowDoc, o: &HtmlOptions) -> String {
                 let img = &doc.images[*image];
                 h.push_str(&format!("<figure class=\"table\"><figcaption>{}</figcaption><img src=\"{}\" width=\"{}\" alt=\"{}\" loading=\"lazy\">", spans_html(caption), esc_html(&(o.image_src)(img)), img.width, esc_html(&alt_text(caption, ""))));
                 if let Some(cells) = table_cells(rows) {
-                    h.push_str("<details><summary>表のテキスト</summary><table>");
+                    h.push_str(&format!("<details><summary>{}</summary><table>", table_text_label(ja)));
                     for (i, r) in cells.iter().enumerate() {
                         h.push_str("<tr>");
                         for c in r {
@@ -719,7 +732,7 @@ pub fn to_html(doc: &ReflowDoc, o: &HtmlOptions) -> String {
                     }
                     h.push_str("</table></details>");
                 } else if !rows.is_empty() {
-                    h.push_str("<details><summary>表のテキスト</summary><pre>");
+                    h.push_str(&format!("<details><summary>{}</summary><pre>", table_text_label(ja)));
                     h.push_str(&esc_html(&rows.iter().map(|r| fallback_row(r)).collect::<Vec<_>>().join("\n")));
                     h.push_str("</pre></details>");
                 }
@@ -902,6 +915,32 @@ mod tests {
         assert_eq!(esc_md("<b>x</b> a_b *c*"), "\\<b>x\\</b> a\\_b \\*c\\*");
         assert_eq!(esc_md("~10 km and ~20 km"), "\\~10 km and \\~20 km");
         assert_eq!(esc_md("costs $5 and $10"), "costs \\$5 and \\$10");
+        // "](" across two spans of other emphasis is no link either.
+        assert_eq!(spans_md(&[sp("see [Note]", false, true), sp("(text)", false, false)]), "*see \\[Note\\]*(text)");
+        assert_eq!(spans_md(&[sp("[Note]", false, false), sp("(text)", true, false)]), "\\[Note\\]**(text)**");
+        assert_eq!(spans_md(&[sp("[3]", false, false), sp(" and (4)", true, false)]), "[3] **and (4)**");
+    }
+
+    #[test]
+    fn formulas_and_table_labels() {
+        let formula = |latex: &str, number: Option<&str>| ReflowDoc {
+            nodes: vec![Node::Formula { image: 0, text: String::new(), latex: Some(latex.into()), number: number.map(String::from) }],
+            images: vec![ReflowImage { id: "f.png".into(), page: 0, bbox: Default::default(), width: 1, height: 1, png: Vec::new() }],
+            ..Default::default()
+        };
+        let md = |d: &ReflowDoc| to_markdown(d, &|im| im.id.clone());
+        assert_eq!(md(&formula("x=1", Some("2"))), "$$\nx=1 \\tag{2}\n$$\n\n");
+        assert_eq!(md(&formula("x=1 \\tag{2}", Some("2"))), "$$\nx=1 \\tag{2}\n$$\n\n");
+        let table = |text: &str| ReflowDoc {
+            nodes: vec![
+                Node::Paragraph { spans: vec![sp(text, false, false)] },
+                Node::Table { image: 0, caption: Vec::new(), rows: vec!["one line".into(), "a\tb\tc".into()] },
+            ],
+            images: vec![ReflowImage { id: "t.png".into(), page: 0, bbox: Default::default(), width: 1, height: 1, png: Vec::new() }],
+            ..Default::default()
+        };
+        assert!(md(&table("English text")).contains("<summary>Table text</summary>"));
+        assert!(md(&table("日本語のテキスト")).contains("<summary>表のテキスト</summary>"));
     }
 
     #[test]
