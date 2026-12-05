@@ -735,7 +735,7 @@ fn line_size(l: &RichLine) -> f32 {
 }
 
 /// Typical body font size: the size carrying the most characters.
-fn body_size(pages: &[PageData]) -> f32 {
+fn body_size<'a>(pages: impl IntoIterator<Item = &'a PageData>) -> f32 {
     let mut hist: HashMap<i32, usize> = HashMap::new();
     for p in pages {
         for b in &p.rich.blocks {
@@ -3467,6 +3467,49 @@ fn vertical_text_area(units: &[Unit], body: f32) -> (f32, f32) {
     if top > bottom { (0.0, 0.0) } else { (top, bottom) }
 }
 
+/// Whether a page is set vertically: as the document (`doc_vertical`) is, unless
+/// the page's text runs the other way nearly throughout. Vertical writing counts
+/// by its CJK characters (a turned figure label of Latin letters can come out as a
+/// vertical line), horizontal by all its characters; turned lines do not count.
+/// (In the samples, the pages that turn have at most a fifth of their text in the
+/// document's direction: a vertical running head beside horizontal text, a page
+/// number, a photograph's caption. Pages with half or more are mixed: vertical
+/// columns beside a horizontal box, a vertical newspaper clipping reproduced in a
+/// horizontal paper. They keep the document's direction, as do pages with only a
+/// short label of the other.)
+fn page_direction(p: &RichPage, doc_vertical: bool) -> bool {
+    let (mut v, mut h) = (0usize, 0usize);
+    for b in &p.blocks {
+        if let RichBlock::Text { lines, .. } = b {
+            for l in lines {
+                if l.vertical {
+                    v += l.chars.iter().filter(|c| is_cjk(c.c)).count();
+                } else if l.dir[1].abs() <= 0.5 {
+                    h += l.chars.iter().filter(|c| !c.c.is_whitespace()).count();
+                }
+            }
+        }
+    }
+    let (own, other) = if doc_vertical { (v, h) } else { (h, v) };
+    if other >= 40 && own * 4 <= other { !doc_vertical } else { doc_vertical }
+}
+
+/// The body type of the pages set against the document's direction (the captions of
+/// plates, a colophon, the horizontal pages of a picture book), when they hold enough
+/// text to tell (else `doc_body`): it is often smaller, and all their text would pass
+/// for notes.
+fn turned_body_size(pages: &[PageData], page_vertical: &[bool], doc_vertical: bool, doc_body: f32) -> f32 {
+    let turned = || pages.iter().zip(page_vertical).filter(|(_, v)| **v != doc_vertical).map(|(p, _)| p);
+    let chars: usize = turned().map(|p| page_text(&p.rich).chars().filter(|c| !c.is_whitespace()).count()).sum();
+    if chars >= 300 { body_size(turned()) } else { doc_body }
+}
+
+/// Whether node `ix` lies on a page not set as `vertical` says (by its anchor's page;
+/// `dir_of_page` holds the direction of each page by number).
+fn node_turned(anchors: &[(u32, f32)], dir_of_page: &[bool], ix: usize, vertical: bool) -> bool {
+    anchors.get(ix).and_then(|a| dir_of_page.get(a.0 as usize)).is_some_and(|&v| v != vertical)
+}
+
 /// Runs a page with MuPDF within the time limit; a page that runs past it is run once
 /// more without its structure tree (see [`crate::doc::drop_struct_parents`]).
 fn run_page<T>(eng: &Engine, page: u32, run: impl Fn() -> Result<T, crate::doc::RunError>) -> Result<T, crate::doc::RunError> {
@@ -3616,8 +3659,14 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         }
     }
     let vertical = vchars > hchars;
+    // Each page's own direction (the document's stays the majority, for the HTML):
+    // a vertical book has horizontal pages, a horizontal paper may hold a vertical one.
+    let page_vertical: Vec<bool> = pages.iter().map(|p| page_direction(&p.rich, vertical)).collect();
+    let body_turned = turned_body_size(&pages, &page_vertical, vertical, body);
+    // The layout model reads horizontal pages. (And, as before, the vertical pages of a
+    // horizontal document, for their pictures only: it reads text in rows.)
     if opts.layout
-        && !vertical
+        && (!vertical || page_vertical.iter().any(|v| !v))
         && let Some(model) = crate::layout::shared_model()
     {
         let t_layout = std::time::Instant::now();
@@ -3626,8 +3675,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
         let mut start = 0;
         while start < pages.len() {
             let end = (start + batch).min(pages.len());
-            for p in &mut pages[start..end] {
-                if !p.ocr && layout_worth(p) {
+            for (k, p) in pages[start..end].iter_mut().enumerate() {
+                if !p.ocr && (!vertical || !page_vertical[start + k]) && layout_worth(p) {
                     p.dl = page_display_list(eng, p.page, limit);
                 }
             }
@@ -3636,6 +3685,11 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                 p.dl = None;
             }
             start = end;
+        }
+        // (Its text regions on a vertical page cut the columns into pieces and join map
+        // labels to them; keeping those that hold no vertical line did no better.)
+        for (p, _) in pages.iter_mut().zip(&page_vertical).filter(|(p, v)| **v && !p.ocr) {
+            p.layout.retain(|&(_, class, _)| class == PICTURE);
         }
         if timing {
             eprintln!("layout {:?}", t_layout.elapsed());
@@ -3650,6 +3704,11 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
     let mut title_size = 0.0f32;
     // Vertical text: did the last paragraph column run to the bottom of the text area?
     let mut last_col_full = false;
+    // The direction of each page by its number, for the page of a node's anchor.
+    let mut dir_of_page = vec![vertical; n];
+    for (p, &v) in pages.iter().zip(&page_vertical) {
+        dir_of_page[p.page as usize] = v;
+    }
     let mut last_para: Option<LastPara> = None;
     // Type size (of the last unit) and page of each paragraph node.
     let mut para_size: HashMap<usize, (f32, u32)> = HashMap::new();
@@ -3683,6 +3742,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
             return Ok(None);
         }
         let t_page = std::time::Instant::now();
+        let vertical = page_vertical[pi];
+        let body = if vertical == doc.vertical { body } else { body_turned };
         if covers[pi] {
             drops::record(p.page, "cover-sheet", "", RectF { x0: 0.0, y0: 0.0, x1: p.rich.width, y1: p.rich.height }, || page_text(&p.rich));
             doc.fill_anchors((p.page, 0.0));
@@ -4715,6 +4776,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                             && u.bbox.y0 - l.bbox.y1 < body * 0.8
                     });
                 let merge = match prev.map(|ix| &doc.nodes[ix]) {
+                    // Text does not run on from a page set in the other direction.
+                    _ if prev.is_some_and(|ix| node_turned(&doc.anchors, &dir_of_page, ix, vertical)) => false,
                     // The first lines of an entry, and a numbered item, start a paragraph of their own.
                     _ if u.refs == refs::Ref::Start || numbered => false,
                     // A reference entry is not continued by what follows the list.
@@ -4879,6 +4942,9 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
     }
     // Unnumbered headings: the level from the rank of their style (size first, then
     // bold, capitals, upright) among the document's heading styles, instead of a flat 3.
+    // (Those of the pages set against the document's direction, a colophon or the
+    // captions of plates, keep theirs: they would shift the levels of the others.)
+    heading_styles.retain(|&(ix, ..)| !node_turned(&doc.anchors, &dir_of_page, ix, vertical));
     {
         // (Capitals outrank size and bold: sections in capitals are often set a point
         // smaller than the bold title-case subsections under them.)
@@ -5548,5 +5614,68 @@ mod tests {
         // Subscripts set apart in a smaller size, and letters in a math font, are no prose.
         let subs = vec![line("core", 105.0, 8.0, 6.0, 0), line("surf", 125.0, 8.0, 6.0, 0), line("cond", 145.0, 8.0, 6.0, 0), line("max", 105.0, 30.0, 10.0, 1)];
         assert_eq!(prose_in_box(&unit, &page(subs)), 0);
+    }
+
+    #[test]
+    fn direction_of_a_page() {
+        // A line of `n` copies of `c`: vertical, horizontal or turned by 90 degrees.
+        let line = |c: char, n: usize, vertical: bool, dir: [f32; 2]| {
+            let chars: Vec<_> = (0..n).map(|i| crate::rich::RichChar { c: if i % 5 == 4 { ' ' } else { c }, ..rc(c, i as f32 * 10.0, i as f32 * 10.0 + 10.0) }).collect();
+            RichLine { bbox: RectF { x0: 0.0, y0: 0.0, x1: 10.0, y1: n as f32 * 10.0 }, vertical, dir, joined: false, chars }
+        };
+        let page = |lines: Vec<RichLine>| RichPage {
+            width: 400.0,
+            height: 600.0,
+            blocks: vec![RichBlock::Text { bbox: RectF { x0: 0.0, y0: 0.0, x1: 400.0, y1: 600.0 }, lines }],
+            fonts: Vec::new(),
+            outlined: false,
+        };
+        let col = |n| line('あ', n, true, [0.0, 1.0]);
+        let row = |c, n| line(c, n, false, [1.0, 0.0]);
+        // A vertical page with a horizontal page number and running head: vertical.
+        assert!(page_direction(&page(vec![col(500), row('5', 3), row('章', 12)]), true));
+        // A horizontal page (contents, a colophon) with a vertical running head down its side.
+        assert!(!page_direction(&page(vec![row('目', 300), col(15)]), true));
+        // Mixed: vertical columns beside a horizontal box of half as much text.
+        assert!(page_direction(&page(vec![col(200), row('文', 400)]), true));
+        // A short horizontal label alone keeps the book's direction.
+        assert!(page_direction(&page(vec![row('図', 30)]), true));
+        // A vertical page in a horizontal document, and a horizontal one there.
+        assert!(page_direction(&page(vec![col(500), row('1', 4)]), false));
+        assert!(!page_direction(&page(vec![row('a', 800), col(300)]), false));
+        // Turned Latin letters taken for vertical lines are no vertical writing.
+        assert!(!page_direction(&page(vec![line('x', 300, true, [0.0, 1.0]), row('a', 20)]), false));
+        // Turned lines count for neither direction.
+        assert!(page_direction(&page(vec![col(100), line('a', 600, false, [0.0, -1.0])]), true));
+    }
+
+    #[test]
+    fn pages_set_the_other_way() {
+        // A page of `n` characters of type size `size`.
+        let page = |no: u32, n: usize, size: f32| {
+            let chars = (0..n).map(|i| crate::rich::RichChar { size, ..rc('a', i as f32, i as f32 + 1.0) }).collect();
+            let line = RichLine { bbox: RectF { x0: 0.0, y0: 0.0, x1: n as f32, y1: 10.0 }, vertical: false, dir: [1.0, 0.0], joined: false, chars };
+            let rich = RichPage {
+                width: 400.0,
+                height: 600.0,
+                blocks: vec![RichBlock::Text { bbox: line.bbox, lines: vec![line] }],
+                fonts: Vec::new(),
+                outlined: false,
+            };
+            PageData { page: no, rich, links: Vec::new(), dl: None, ocr: false, scan: false, layout: Vec::new() }
+        };
+        // A vertical book in 10 pt with two horizontal pages in 8 pt.
+        let pages = vec![page(0, 900, 10.0), page(1, 200, 8.0), page(2, 900, 10.0), page(3, 200, 8.0)];
+        let dirs = [true, false, true, false];
+        assert_eq!(body_size(&pages), 10.0);
+        assert_eq!(turned_body_size(&pages, &dirs, true, 10.0), 8.0);
+        // Too little text on them to tell: the document's.
+        assert_eq!(turned_body_size(&pages[..2], &dirs[..2], true, 10.0), 10.0);
+        // A node on a page of the other direction, by its anchor; without an anchor, none.
+        let anchors = [(0, 0.0), (1, 0.0), (2, 0.0)];
+        assert!(!node_turned(&anchors, &dirs, 0, true));
+        assert!(node_turned(&anchors, &dirs, 1, true));
+        assert!(node_turned(&anchors, &dirs, 2, false));
+        assert!(!node_turned(&anchors, &dirs, 5, true));
     }
 }
