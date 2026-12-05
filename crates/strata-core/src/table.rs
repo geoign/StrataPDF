@@ -102,9 +102,10 @@ fn numbers_side_by_side(cell: &str, seg: &str) -> bool {
     ends_number && starts_number
 }
 
-/// Column boundaries (x positions between columns).
+/// Column boundaries (x positions between columns): the vertical ruling lines that
+/// span most of the table, and the gutters between the text that hold no such line (a
+/// table may rule only some of its columns: after the first one, or between groups).
 fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32> {
-    // Vertical ruling lines spanning most of the table.
     let mut vx: Vec<f32> = rulings
         .iter()
         .filter(|r| r.width() < 2.5 && r.height() > region.height() * 0.5)
@@ -113,10 +114,27 @@ fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32>
         .collect();
     vx.sort_by(f32::total_cmp);
     vx.dedup_by(|a, b| (*a - *b).abs() < 3.0);
-    if !vx.is_empty() {
-        return vx;
+    // A gutter with a ruling in it (or at its edge, where a letter's box reaches over
+    // the line) is that ruling's cut.
+    let unruled: Vec<f32> = gutters(rows, region).into_iter().filter(|&(a, b)| !vx.iter().any(|x| *x > a - 3.0 && *x < b + 3.0)).map(|(a, b)| (a + b) * 0.5).collect();
+    // The others are cuts too, unless most of the ruled cells hold none: a table that
+    // rules most of its columns apart rules all of them, and a gap there without a
+    // ruling lies inside a cell (a value and its unit set apart). (The ruled cells: the
+    // spans between the rulings that have text on both sides.)
+    let (lo, hi) = rows.iter().flatten().fold((f32::MAX, f32::MIN), |(lo, hi), s| (lo.min(s.rect.x0), hi.max(s.rect.x1)));
+    let inner: Vec<f32> = vx.iter().copied().filter(|x| *x > lo && *x < hi).collect();
+    let split = (0..=inner.len()).filter(|&k| unruled.iter().any(|g| (k == 0 || *g > inner[k - 1]) && (k == inner.len() || *g < inner[k]))).count();
+    let mut cuts = vx;
+    if split * 2 >= inner.len() + 1 {
+        cuts.extend(unruled);
+        cuts.sort_by(f32::total_cmp);
     }
-    // Otherwise: x ranges covered by text in few rows are gutters. Spanning
+    cuts
+}
+
+/// The gutters between columns (x ranges, left to right).
+fn gutters(rows: &[Vec<&Seg>], region: RectF) -> Vec<(f32, f32)> {
+    // x ranges covered by text in few rows are gutters. Spanning
     // cells (headers) cover gutters in one or two rows only, so a small share
     // of rows is tolerated.
     // (A row of one segment wider than half the table, a title or a note under
@@ -157,7 +175,7 @@ fn column_cuts(rows: &[Vec<&Seg>], region: RectF, rulings: &[RectF]) -> Vec<f32>
             }
             // Gutters must be wider than a thin space.
             if i - start >= 3 {
-                cuts.push(x0 as f32 + (start + i) as f32 * 0.5);
+                cuts.push((x0 as f32 + start as f32, x0 as f32 + i as f32));
             }
         } else {
             i += 1;
@@ -201,7 +219,7 @@ pub struct TableStats {
     /// The most crowded cells below the first row whose second segment starts where
     /// a crowded heading's does (a column whose gutter was not found).
     pub missed_column: usize,
-    /// Rows in the table.
+    /// Rows in the table (the second lines of wrapped labels counted as rows).
     pub rows: usize,
 }
 
@@ -236,6 +254,17 @@ fn continues_row(prev: &[String], r: &[String], typical: usize, gap: f32, h: f32
         return false;
     }
     r.iter().zip(prev).all(|(t, p)| t.is_empty() || (!p.is_empty() && !(data_like(t) && data_like(p))))
+}
+
+/// Whether a line of a table that fills its first cell only continues the first cell of
+/// the row above (a label wrapped onto two lines) rather than starting a row (a group's
+/// label, a note): the row above fills two or more cells, its first one too, and a
+/// number under a number is a row of its own. (The caller checks that the line follows
+/// the row more closely than rows follow each other, inside the first column, with no
+/// rule between them.)
+fn continues_first_cell(prev: &[String], r: &[String]) -> bool {
+    let filled = |v: &[String]| v.iter().filter(|c| !c.is_empty()).count();
+    r.len() >= 2 && !r[0].is_empty() && filled(r) == 1 && !prev[0].is_empty() && filled(prev) >= 2 && !(data_like(&r[0]) && data_like(&prev[0]))
 }
 
 /// [`build_table`] with the numbers behind its issues.
@@ -359,7 +388,19 @@ pub(crate) fn build_grid_sized(mut segs: Vec<Seg>, region: RectF, rulings: &[Rec
     let (candidates, tight) = (1..table.len()).filter(|&i| table[i].2[0].is_empty()).fold((0, 0), |(c, t), i| (c + 1, t + (pitch[i] < row_pitch * 0.9) as usize));
     let set_closer = tight >= 2 && tight * 2 >= candidates;
     let close = |d: f32| size.is_none_or(|s| d <= s * 1.6) && (!set_closer || d < row_pitch * 0.9);
+    // (A line that fills the first cell only continues it where it follows the row more
+    // closely than rows follow each other, stays inside the first column, and no rule
+    // runs between them over its text.)
+    let wrapped = |i: usize| {
+        let (above, below) = ((rows[i - 1].3.y0 + rows[i - 1].3.y1) * 0.5, (rows[i].3.y0 + rows[i].3.y1) * 0.5);
+        let (x0, x1) = rows[i].2.iter().fold((f32::MAX, f32::MIN), |(a, b), s| (a.min(s.rect.x0), b.max(s.rect.x1)));
+        let ruled_off = rulings.iter().any(|g| g.height() < 2.5 && g.width() >= 5.0 && g.x0 < x1 && g.x1 > x0 && (g.y0 + g.y1) * 0.5 > above && (g.y0 + g.y1) * 0.5 < below);
+        size.is_none_or(|s| pitch[i] <= s * 1.6) && pitch[i] < row_pitch * 0.9 && cuts.first().is_none_or(|c| x1 < *c) && !ruled_off
+    };
     let mut merged: Vec<(f32, f32, Vec<String>)> = Vec::new();
+    // The rows that carry on the label of the row above (or of the row above that row's
+    // other such lines), joined to it once the grid has been judged.
+    let mut labels: Vec<usize> = Vec::new();
     for (i, r) in table.into_iter().enumerate() {
         if let Some(prev) = merged.last_mut()
             && close(pitch[i])
@@ -374,9 +415,16 @@ pub(crate) fn build_grid_sized(mut segs: Vec<Seg>, region: RectF, rulings: &[Rec
             stats.continuations += 1;
             continue;
         }
+        let mut k = merged.len();
+        while k > 0 && labels.contains(&(k - 1)) {
+            k -= 1;
+        }
+        if k > 0 && continues_first_cell(&merged[k - 1].2, &r.2) && wrapped(i) {
+            labels.push(merged.len());
+        }
         merged.push(r);
     }
-    let rows: Vec<Vec<String>> = merged.into_iter().map(|r| r.2).collect();
+    let mut rows: Vec<Vec<String>> = merged.into_iter().map(|r| r.2).collect();
 
     // Structural checks.
     let typical = {
@@ -405,6 +453,15 @@ pub(crate) fn build_grid_sized(mut segs: Vec<Seg>, region: RectF, rulings: &[Rec
                 stats.non_numeric.push((c, vals.len() - num));
             }
         }
+    }
+    // The wrapped labels join their rows (after the checks: a grid they would make look
+    // sounder is judged as it is laid out).
+    for &k in labels.iter().rev() {
+        let line = rows.remove(k);
+        rows[k - 1][0] = join_text(&rows[k - 1][0], &line[0]);
+        stats.continuations += 1;
+        stats.short_rows.retain(|&i| i != k + 1);
+        stats.short_rows.iter_mut().filter(|i| **i > k + 1).for_each(|i| *i -= 1);
     }
     if rows.len() < 2 || ncol < 2 {
         issues.push(format!("{} 行 × {} 列しか検出できませんでした。範囲や列の区切りを確認してください", rows.len(), ncol));
@@ -931,6 +988,105 @@ mod tests {
         segs.insert(2, seg(120.0, 10.0, 140.0, "Type"));
         let (t, _) = build_grid(segs, region(), &[], TableSource::TextLayer);
         assert_eq!(t.rows[0], vec!["Gear Sample", "Type", "Depth"]);
+    }
+
+    fn vrule(x: f32) -> RectF {
+        RectF { x0: x - 0.25, y0: 5.0, x1: x + 0.25, y1: 195.0 }
+    }
+
+    #[test]
+    fn a_ruling_after_the_first_column_only() {
+        // The labels ruled off from the values, the values' columns apart by gutters
+        // alone: all four columns (not the labels and one column of crowded values).
+        let mut segs = vec![seg(10.0, 10.0, 60.0, "Sample"), seg(110.0, 10.0, 140.0, "SiO2"), seg(170.0, 10.0, 200.0, "TiO2"), seg(230.0, 10.0, 260.0, "MgO")];
+        for (k, y) in [30.0, 50.0, 70.0].into_iter().enumerate() {
+            // (The labels' boxes reach over the ruling's line.)
+            segs.push(seg(10.0, y, 90.5, &format!("Sample S{k}")));
+            segs.push(seg(110.0, y, 135.0, "50.1"));
+            segs.push(seg(170.0, y, 190.0, "1.2"));
+            segs.push(seg(230.0, y, 250.0, "6.3"));
+        }
+        let (t, stats) = build_grid(segs, region(), &[vrule(90.0)], TableSource::TextLayer);
+        assert_eq!(t.rows[0], vec!["Sample", "SiO2", "TiO2", "MgO"]);
+        assert_eq!(t.rows[1], vec!["Sample S0", "50.1", "1.2", "6.3"]);
+        assert!(!stats.doubtful(), "{stats:?}");
+    }
+
+    #[test]
+    fn rulings_between_groups_of_columns() {
+        // Rulings after the labels, between two groups of two columns and before the
+        // notes: half of the ruled cells hold two columns.
+        let mut segs = vec![seg(10.0, 10.0, 35.0, "Site"), seg(55.0, 10.0, 75.0, "Fe"), seg(90.0, 10.0, 110.0, "Mg"), seg(135.0, 10.0, 155.0, "Fe"), seg(170.0, 10.0, 190.0, "Mg"), seg(215.0, 10.0, 240.0, "Note")];
+        for (k, y) in [30.0, 50.0, 70.0].into_iter().enumerate() {
+            segs.push(seg(10.0, y, 35.0, &format!("S{k}")));
+            for x in [55.0, 90.0, 135.0, 170.0] {
+                segs.push(seg(x, y, x + 20.0, "0.12"));
+            }
+            segs.push(seg(215.0, y, 260.0, "cored"));
+        }
+        let t = build_table(segs, region(), &[vrule(45.0), vrule(125.0), vrule(205.0)], TableSource::TextLayer);
+        assert_eq!(t.rows[0], vec!["Site", "Fe", "Mg", "Fe", "Mg", "Note"]);
+        assert_eq!(t.rows[3], vec!["S2", "0.12", "0.12", "0.12", "0.12", "cored"]);
+    }
+
+    #[test]
+    fn a_fully_ruled_table_keeps_its_cells() {
+        // Every column ruled; a value and its unit set apart in each cell of the middle
+        // column: one cell, not two columns.
+        let mut segs = vec![seg(10.0, 10.0, 60.0, "Name"), seg(100.0, 10.0, 130.0, "Depth"), seg(210.0, 10.0, 250.0, "Note")];
+        for (k, y) in [30.0, 50.0, 70.0].into_iter().enumerate() {
+            segs.push(seg(10.0, y, 50.0, &format!("Core {k}")));
+            segs.push(seg(100.0, y, 120.0, "12.5"));
+            segs.push(seg(165.0, y, 180.0, "km"));
+            segs.push(seg(210.0, y, 250.0, "cored"));
+        }
+        let t = build_table(segs, region(), &[vrule(80.0), vrule(190.0)], TableSource::TextLayer);
+        assert_eq!(t.rows[0], vec!["Name", "Depth", "Note"]);
+        assert_eq!(t.rows[1], vec!["Core 0", "12.5 km", "cored"]);
+    }
+
+    #[test]
+    fn a_label_wrapped_onto_two_lines() {
+        // 8-point text, rows 20 apart; the first row's label runs onto a line `wrap`
+        // below it that fills no other cell.
+        let table = |label: &str, (second, x1): (&str, f32), wrap: f32| {
+            let mut segs = vec![seg_h(10.0, 10.0, 60.0, 8.0, "Site"), seg_h(110.0, 10.0, 150.0, 8.0, "Depth"), seg_h(210.0, 10.0, 260.0, 8.0, "Gear")];
+            segs.push(seg_h(10.0, 30.0, 70.0, 8.0, label));
+            segs.push(seg_h(110.0, 30.0, 130.0, 8.0, "1310"));
+            segs.push(seg_h(210.0, 30.0, 250.0, 8.0, "dredge"));
+            segs.push(seg_h(10.0, 30.0 + wrap, x1, 8.0, second));
+            for (k, site) in ["Saddle", "Flank"].into_iter().enumerate() {
+                let y = 50.0 + wrap + 20.0 * k as f32;
+                segs.push(seg_h(10.0, y, 50.0, 8.0, site));
+                segs.push(seg_h(110.0, y, 130.0, 8.0, "1650"));
+                segs.push(seg_h(210.0, y, 250.0, 8.0, "dredge"));
+            }
+            segs
+        };
+        let grid = |segs: Vec<Seg>, rulings: &[RectF]| build_grid_sized(segs, region(), rulings, TableSource::TextLayer, Some(8.0));
+        // Closer than the rows: one cell.
+        let (t, stats) = grid(table("Ridge crest", ("(summit)", 60.0), 10.0), &[]);
+        assert_eq!(t.rows[1], vec!["Ridge crest (summit)", "1310", "dredge"]);
+        assert_eq!((t.rows.len(), stats.continuations, stats.rows), (4, 1, 5));
+        assert!(stats.short_rows.is_empty() && !stats.doubtful(), "{stats:?}");
+        // On three lines.
+        let mut segs = table("Ridge crest", ("(summit", 60.0), 10.0);
+        segs.push(seg_h(10.0, 50.0, 40.0, 8.0, "area)"));
+        let (t, stats) = grid(segs, &[]);
+        assert_eq!(t.rows[1], vec!["Ridge crest (summit area)", "1310", "dredge"]);
+        assert_eq!((t.rows.len(), stats.continuations), (4, 2));
+        // A rule between the lines, the lines as far apart as the rows, a number under a
+        // number, a line reaching past the first column: a row of its own.
+        let rule = RectF { x0: 5.0, y0: 39.0, x1: 280.0, y1: 39.5 };
+        for (segs, rulings) in [
+            (table("Ridge crest", ("(summit)", 60.0), 10.0), vec![rule]),
+            (table("Ridge crest", ("(summit)", 60.0), 20.0), vec![]),
+            (table("12", ("13", 25.0), 10.0), vec![]),
+            (table("Ridge crest", ("dredged twice, see text", 100.0), 10.0), vec![]),
+        ] {
+            let (t, stats) = grid(segs, &rulings);
+            assert_eq!((t.rows.len(), stats.continuations), (5, 0), "{:?}", t.rows);
+        }
     }
 
     #[test]
