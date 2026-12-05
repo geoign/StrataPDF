@@ -2426,6 +2426,22 @@ fn is_list_marker(t: &str) -> bool {
     }
 }
 
+/// An item opening with a list marker ([`is_list_marker`]) that holds text after the
+/// marker, a word first: not a bullet or a number in brackets ("(466)") alone, nor a
+/// subtitle set between dashes ("– A subtitle –"), nor an equation whose number the
+/// reading order put in front ("(4) D = C/C") or that a dash opens ("– (x, y) …").
+fn item_has_text(t: &str) -> bool {
+    let t = t.trim();
+    let rest = match t.chars().next() {
+        Some('(') => t.find(')').map_or("", |k| &t[k + 1..]),
+        Some(m) if t.ends_with(m) => "",
+        Some(m) => &t[m.len_utf8()..],
+        None => "",
+    };
+    let rest = rest.trim_start();
+    rest.chars().next().is_some_and(char::is_alphabetic) && rest.chars().filter(|c| c.is_alphabetic()).count() >= 2 && !rest.contains(['=', '＝'])
+}
+
 /// The last token of `prev` is a URL or DOI cut at a line end, and `next`
 /// carries on with it: no space between them.
 fn url_continues(prev: &str, next: &str) -> bool {
@@ -4660,17 +4676,25 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                 || (!vertical && !in_refs && if p.ocr { dates_line(&text) || (note_opening(&text) && u.bbox.y0 > p.rich.height * 0.75) } else { is_note(u, &ordered, i, &text, body) })
             {
                 doc.nodes.push(Node::Footnote { spans });
-            } else if is_list_marker(&text)
-                && !(text.trim_start().starts_with('(')
-                    && doc.nodes.iter().rev().find(|n| !matches!(n, Node::PageStart { .. } | Node::Figure { .. } | Node::Table { .. } | Node::Footnote { .. })).is_some_and(|n| matches!(n, Node::Paragraph { spans } if !ends_sentence(&spans_text(spans)))))
-            {
+            } else {
+                // An item with a marker of its own ("•", "(a)") starts a list item.
                 // (A citation or a symbol in brackets that carries on an open sentence,
                 // "(22)", "(dz)", is no list marker.)
-                doc.nodes.push(Node::ListItem { spans });
-            } else {
+                let marked = is_list_marker(&text)
+                    && !(text.trim_start().starts_with('(')
+                        && doc.nodes.iter().rev().find(|n| !matches!(n, Node::PageStart { .. } | Node::Figure { .. } | Node::Table { .. } | Node::Footnote { .. })).is_some_and(|n| matches!(n, Node::Paragraph { spans } if !ends_sentence(&spans_text(spans)))));
+                // An item with text is carried on by the unit after it, across a column or
+                // page break, as a paragraph is; a bullet or "(466)" alone is not. (Not in
+                // vertical text, where a mark opening a column is as often OCR's reading of a
+                // picture.)
+                if marked && (vertical || !item_has_text(&text)) {
+                    doc.nodes.push(Node::ListItem { spans });
+                    i += 1;
+                    continue;
+                }
                 // A numbered item of a list is a paragraph that starts a list item (and is
                 // carried on by the unit after it, as any paragraph is).
-                let numbered = !vertical && numbered_item(&ordered, i);
+                let numbered = !marked && !vertical && numbered_item(&ordered, i);
                 // Continuation across a column or page break; figures, tables,
                 // footnotes and stray captions that interrupt a paragraph are floats
                 // and are skipped.
@@ -4715,12 +4739,12 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                             && u.bbox.y0 - l.bbox.y1 < body * 0.8
                     });
                 let merge = match prev.map(|ix| &doc.nodes[ix]) {
-                    // The first lines of an entry, and a numbered item, start a paragraph of their own.
-                    _ if u.refs == refs::Ref::Start || numbered => false,
+                    // The first lines of an entry, and an item of a list, start a paragraph of their own.
+                    _ if u.refs == refs::Ref::Start || numbered || marked => false,
                     // A reference entry is not continued by what follows the list.
                     Some(Node::Paragraph { .. }) if prev == ref_node => false,
-                    // A list item carries on only if it was a paragraph first (a numbered item):
-                    // a bullet or "(466)" alone is followed by a paragraph of its own.
+                    // A list item carries on only if it holds text: a bullet or "(466)"
+                    // alone is followed by a paragraph of its own.
                     Some(Node::ListItem { .. }) if !last_para.as_ref().is_some_and(|l| Some(l.node) == prev) => false,
                     Some(Node::Paragraph { spans: prev_spans } | Node::ListItem { spans: prev_spans }) => {
                         if vertical {
@@ -4819,8 +4843,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     last_para = Some(LastPara { node: idx, cut_at_edge, last_full, page: p.page, bbox: u.bbox, size, slot });
                     para_size.insert(idx, (size, p.page));
                 } else {
-                    body_started |= text.chars().count() >= 400;
-                    doc.nodes.push(if numbered { Node::ListItem { spans } } else { Node::Paragraph { spans } });
+                    body_started |= !marked && text.chars().count() >= 400;
+                    doc.nodes.push(if numbered || marked { Node::ListItem { spans } } else { Node::Paragraph { spans } });
                     last_para = Some(LastPara { node: doc.nodes.len() - 1, cut_at_edge, last_full, page: p.page, bbox: u.bbox, size, slot: u.bbox });
                     para_size.insert(doc.nodes.len() - 1, (size, p.page));
                 }
@@ -5204,6 +5228,24 @@ mod tests {
         // A numbered reference is no item of this kind.
         assert_eq!(item_number("1. R. S. J. Sparks, J. Volcanol. Geotherm. Res. 3, 1–37 (1978)."), None);
         assert_eq!(item_number("2. Smith, J., 2001, Title of the paper. Journal 1, 2-3."), None);
+    }
+
+    #[test]
+    fn items_with_text() {
+        // An item that holds text is carried on like a paragraph.
+        assert!(item_has_text("• The first point of the list"));
+        assert!(item_has_text("(a) Lava flows of the"));
+        assert!(item_has_text("・観測の方法"));
+        // A bare marker, or a number in brackets alone, is not.
+        assert!(!item_has_text("•"));
+        assert!(!item_has_text("• "));
+        assert!(!item_has_text("(466)"));
+        assert!(!item_has_text("(2a) 3.5"));
+        // A subtitle between dashes is no item to carry on.
+        assert!(!item_has_text("– A subtitle of the paper –"));
+        // Nor is an equation with its number in front.
+        assert!(!item_has_text("(4) D = Cr/Cw"));
+        assert!(!item_has_text("– (x0, x1) -- min Nx - Ny (10)"));
     }
 
     #[test]
