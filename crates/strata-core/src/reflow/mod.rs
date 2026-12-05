@@ -1066,8 +1066,10 @@ fn split_paragraphs(units: Vec<Unit>, body: f32) -> Vec<Unit> {
             out.push(u);
             continue;
         }
-        // The usual left edge: the most common start of the unit's lines.
-        let mut starts: Vec<f32> = u.lines.iter().map(|l| l.bbox.x0).collect();
+        // The usual left edge: the most common start of the unit's lines, from their first
+        // ink (a Japanese paragraph is indented by an ideographic space whose glyph box
+        // starts at the edge).
+        let mut starts: Vec<f32> = u.lines.iter().map(|l| ink_box(l).x0).collect();
         starts.sort_by(f32::total_cmp);
         let edge = starts
             .iter()
@@ -1078,8 +1080,12 @@ fn split_paragraphs(units: Vec<Unit>, body: f32) -> Vec<Unit> {
         let mut cuts: Vec<usize> = Vec::new();
         for k in 1..u.lines.len() {
             let (prev, l) = (&u.lines[k - 1], &u.lines[k]);
-            let short = prev.bbox.x1 < right - body * 1.5 && ends_sentence(&prev.text());
-            let indented = l.bbox.x0 - edge > body * 0.6 && l.bbox.x0 - edge < body * 4.0;
+            let x0 = ink_box(l).x0;
+            let indented = x0 - edge > body * 0.6 && x0 - edge < body * 4.0;
+            // An indent typed as a blank (an ideographic space before the first ink, in a
+            // box at the edge) opens a paragraph even after a sentence that filled its line.
+            let typed = indented && l.bbox.x0 - edge < body * 0.3;
+            let short = (prev.bbox.x1 < right - body * 1.5 || typed) && ends_sentence(&prev.text());
             let below = l.bbox.y0 >= prev.bbox.y0 + prev.bbox.height() * 0.5;
             if short && indented && below {
                 cuts.push(k);
@@ -2416,6 +2422,22 @@ fn is_list_marker(t: &str) -> bool {
     }
 }
 
+/// An item opening with a list marker ([`is_list_marker`]) that holds text after the
+/// marker, a word first: not a bullet or a number in brackets ("(466)") alone, nor a
+/// subtitle set between dashes ("– A subtitle –"), nor an equation whose number the
+/// reading order put in front ("(4) D = C/C") or that a dash opens ("– (x, y) …").
+fn item_has_text(t: &str) -> bool {
+    let t = t.trim();
+    let rest = match t.chars().next() {
+        Some('(') => t.find(')').map_or("", |k| &t[k + 1..]),
+        Some(m) if t.ends_with(m) => "",
+        Some(m) => &t[m.len_utf8()..],
+        None => "",
+    };
+    let rest = rest.trim_start();
+    rest.chars().next().is_some_and(char::is_alphabetic) && rest.chars().filter(|c| c.is_alphabetic()).count() >= 2 && !rest.contains(['=', '＝'])
+}
+
 /// The last token of `prev` is a URL or DOI cut at a line end, and `next`
 /// carries on with it: no space between them.
 fn url_continues(prev: &str, next: &str) -> bool {
@@ -2952,6 +2974,44 @@ fn column_edges(units: &[Unit], i: usize) -> (bool, bool) {
     (top, bottom)
 }
 
+/// The width of the column a text unit stands in: that of the widest block of running
+/// text (two lines or more) above or below it that starts where it does, at the left
+/// edge of the column, leaving out blocks that reach over the column beside it (a
+/// full-width title or abstract over two columns): those that take in the running text
+/// of another column, beside the unit at its height. None without such a block, or if
+/// the block right above the unit (below it, at the top of a column) starts elsewhere:
+/// a line set in from its column (the source under a quotation, a caption under the
+/// legend of a figure) is no line of running text.
+fn column_width(units: &[Unit], i: usize) -> Option<f32> {
+    let u = &units[i];
+    // (Some lines of words: not a narrow block of labels or OCR's reading of a picture.)
+    let running = |o: &Unit| o.kind == UnitKind::Text && o.lines.len() >= 2 && o.bbox.width() >= o.size() * 8.0;
+    let beside: Vec<RectF> = units
+        .iter()
+        .enumerate()
+        .filter(|&(k, o)| k != i && running(o) && (o.bbox.x1 <= u.bbox.x0 || o.bbox.x0 >= u.bbox.x1) && o.bbox.y0 < u.bbox.y1 && o.bbox.y1 > u.bbox.y0)
+        .map(|(_, o)| o.bbox)
+        .collect();
+    // (Pieces side by side within one column, a formula beside its number, are narrow.)
+    let over_columns = |o: &RectF| beside.iter().any(|b| b.x0 >= o.x0 - 1.0 && b.x1 <= o.x1 + 1.0 && b.width() >= o.width() * 0.3);
+    let column: Vec<RectF> = units
+        .iter()
+        .enumerate()
+        .filter(|&(j, o)| j != i && running(o) && o.bbox.x0 < u.bbox.x1 && o.bbox.x1 > u.bbox.x0 && !over_columns(&o.bbox))
+        .map(|(_, o)| o.bbox)
+        .collect();
+    let aligned = |o: &RectF| (o.x0 - u.bbox.x0).abs() <= u.size() * 2.0;
+    let next = column
+        .iter()
+        .filter(|o| o.y1 <= u.bbox.y0 + 1.0)
+        .max_by(|a, b| a.y1.total_cmp(&b.y1))
+        .or_else(|| column.iter().filter(|o| o.y0 >= u.bbox.y1 - 1.0).min_by(|a, b| a.y0.total_cmp(&b.y0)))?;
+    if !aligned(next) {
+        return None;
+    }
+    column.iter().filter(|o| aligned(o)).map(|o| o.width()).reduce(f32::max)
+}
+
 /// A line set apart from another as a heading is from its text: in a font (by name,
 /// without the tag of a subset, "ABCDEF+Times-Bold") that the other line does not use
 /// for any character, or all in bold while the other is not.
@@ -3010,10 +3070,13 @@ fn closing_heading_line(u: &Unit, fonts: &[FontInfo], body: f32) -> Option<usize
 fn first_line_indented(units: &[Unit], i: usize, body: f32) -> bool {
     let u = &units[i];
     let Some(first) = u.lines.first() else { return false };
+    // (From the first ink: an ideographic space indenting a Japanese paragraph has a
+    // glyph box at the edge.)
+    let x = ink_box(first).x0;
     if u.lines.len() >= 2 {
-        return first.bbox.x0 - u.bbox.x0 > body * 0.6;
+        let edge = u.lines.iter().map(|l| ink_box(l).x0).fold(f32::INFINITY, f32::min);
+        return x - edge > body * 0.6;
     }
-    let x = first.bbox.x0;
     let size = u.size();
     // Paragraphs of the column: in the same type, starting at most a few ems left of
     // the line and reaching well right of it.
@@ -3021,7 +3084,7 @@ fn first_line_indented(units: &[Unit], i: usize, body: f32) -> bool {
         .iter()
         .enumerate()
         .filter(|(j, o)| *j != i && o.kind == UnitKind::Text && o.lines.len() >= 2 && (o.size() - size).abs() <= size * 0.1 && o.bbox.x0 <= x + body * 0.3 && o.bbox.x0 >= x - body * 4.0 && o.bbox.x1 > x + body * 4.0)
-        .flat_map(|(_, o)| o.lines.iter().map(|l| l.bbox.x0))
+        .flat_map(|(_, o)| o.lines.iter().map(ink_box).map(|b| b.x0))
         .collect();
     let edge = starts.iter().copied().max_by_key(|&s| starts.iter().filter(|&&t| (t - s).abs() < body * 0.3).count());
     edge.is_some_and(|e| x - e > body * 0.6 && x - e < body * 4.0)
@@ -4711,17 +4774,25 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                 || (!vertical && !in_refs && if p.ocr { dates_line(&text) || (note_opening(&text) && u.bbox.y0 > p.rich.height * 0.75) } else { is_note(u, &ordered, i, &text, body) })
             {
                 doc.nodes.push(Node::Footnote { spans });
-            } else if is_list_marker(&text)
-                && !(text.trim_start().starts_with('(')
-                    && doc.nodes.iter().rev().find(|n| !matches!(n, Node::PageStart { .. } | Node::Figure { .. } | Node::Table { .. } | Node::Footnote { .. })).is_some_and(|n| matches!(n, Node::Paragraph { spans } if !ends_sentence(&spans_text(spans)))))
-            {
+            } else {
+                // An item with a marker of its own ("•", "(a)") starts a list item.
                 // (A citation or a symbol in brackets that carries on an open sentence,
                 // "(22)", "(dz)", is no list marker.)
-                doc.nodes.push(Node::ListItem { spans });
-            } else {
+                let marked = is_list_marker(&text)
+                    && !(text.trim_start().starts_with('(')
+                        && doc.nodes.iter().rev().find(|n| !matches!(n, Node::PageStart { .. } | Node::Figure { .. } | Node::Table { .. } | Node::Footnote { .. })).is_some_and(|n| matches!(n, Node::Paragraph { spans } if !ends_sentence(&spans_text(spans)))));
+                // An item with text is carried on by the unit after it, across a column or
+                // page break, as a paragraph is; a bullet or "(466)" alone is not. (Not in
+                // vertical text, where a mark opening a column is as often OCR's reading of a
+                // picture.)
+                if marked && (vertical || !item_has_text(&text)) {
+                    doc.nodes.push(Node::ListItem { spans });
+                    i += 1;
+                    continue;
+                }
                 // A numbered item of a list is a paragraph that starts a list item (and is
                 // carried on by the unit after it, as any paragraph is).
-                let numbered = !vertical && numbered_item(&ordered, i);
+                let numbered = !marked && !vertical && numbered_item(&ordered, i);
                 // Continuation across a column or page break; figures, tables,
                 // footnotes and stray captions that interrupt a paragraph are floats
                 // and are skipped.
@@ -4768,12 +4839,12 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                 let merge = match prev.map(|ix| &doc.nodes[ix]) {
                     // Text does not run on from a page set in the other direction.
                     _ if prev.is_some_and(|ix| node_turned(&doc.anchors, &dir_of_page, ix, vertical)) => false,
-                    // The first lines of an entry, and a numbered item, start a paragraph of their own.
-                    _ if u.refs == refs::Ref::Start || numbered => false,
+                    // The first lines of an entry, and an item of a list, start a paragraph of their own.
+                    _ if u.refs == refs::Ref::Start || numbered || marked => false,
                     // A reference entry is not continued by what follows the list.
                     Some(Node::Paragraph { .. }) if prev == ref_node => false,
-                    // A list item carries on only if it was a paragraph first (a numbered item):
-                    // a bullet or "(466)" alone is followed by a paragraph of its own.
+                    // A list item carries on only if it holds text: a bullet or "(466)"
+                    // alone is followed by a paragraph of its own.
                     Some(Node::ListItem { .. }) if !last_para.as_ref().is_some_and(|l| Some(l.node) == prev) => false,
                     Some(Node::Paragraph { spans: prev_spans } | Node::ListItem { spans: prev_spans }) => {
                         if vertical {
@@ -4844,7 +4915,11 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     }
                     None => false,
                 };
-                let cut_at_edge = at_bottom && last_full;
+                // (A line alone at the foot of a column, against its own column: a title or
+                // an abstract over two columns is wider. Not on a scan, where OCR's lines
+                // stand one to a unit, in sizes of their own, among notes and labels.)
+                let cut_at_edge = at_bottom
+                    && (last_full || (u.lines.len() == 1 && !p.scan && column_width(&ordered, i).is_some_and(|w| u.lines[0].bbox.width() >= w * 0.8)));
                 if vertical {
                     let (top, bottom) = vertical_text_area(&ordered, body);
                     // (Its last column, the leftmost.)
@@ -4872,8 +4947,8 @@ fn build(eng: &Engine, opts: &ReflowOptions, progress: &(dyn Fn(usize, usize) + 
                     last_para = Some(LastPara { node: idx, cut_at_edge, last_full, page: p.page, bbox: u.bbox, size, slot });
                     para_size.insert(idx, (size, p.page));
                 } else {
-                    body_started |= text.chars().count() >= 400;
-                    doc.nodes.push(if numbered { Node::ListItem { spans } } else { Node::Paragraph { spans } });
+                    body_started |= !marked && text.chars().count() >= 400;
+                    doc.nodes.push(if numbered || marked { Node::ListItem { spans } } else { Node::Paragraph { spans } });
                     last_para = Some(LastPara { node: doc.nodes.len() - 1, cut_at_edge, last_full, page: p.page, bbox: u.bbox, size, slot: u.bbox });
                     para_size.insert(doc.nodes.len() - 1, (size, p.page));
                 }
@@ -5265,6 +5340,24 @@ mod tests {
     }
 
     #[test]
+    fn items_with_text() {
+        // An item that holds text is carried on like a paragraph.
+        assert!(item_has_text("• The first point of the list"));
+        assert!(item_has_text("(a) Lava flows of the"));
+        assert!(item_has_text("・観測の方法"));
+        // A bare marker, or a number in brackets alone, is not.
+        assert!(!item_has_text("•"));
+        assert!(!item_has_text("• "));
+        assert!(!item_has_text("(466)"));
+        assert!(!item_has_text("(2a) 3.5"));
+        // A subtitle between dashes is no item to carry on.
+        assert!(!item_has_text("– A subtitle of the paper –"));
+        // Nor is an equation with its number in front.
+        assert!(!item_has_text("(4) D = Cr/Cw"));
+        assert!(!item_has_text("– (x0, x1) -- min Nx - Ny (10)"));
+    }
+
+    #[test]
     fn heading_numbers() {
         assert_eq!(numbered_heading_depth("3. Methods"), Some(1));
         assert_eq!(numbered_heading_depth("3.1. Thin section microscopy"), Some(2));
@@ -5565,6 +5658,65 @@ mod tests {
         assert!(first_line_indented(&units, 0, 10.0));
         assert!(first_line_indented(&units, 1, 10.0));
         assert!(!first_line_indented(&units, 2, 10.0));
+        // A Japanese paragraph indented by an ideographic space (extracted as a space
+        // whose glyph box starts at the edge): indented by its first ink.
+        let ja = unit_of(vec![line_at(" 段落の最初の行である", 0.0, 0.0, 0), line_at("次の行が続く。", 0.0, 12.0, 0)]);
+        assert!(first_line_indented(&[ja], 0, 10.0));
+    }
+
+    #[test]
+    fn japanese_paragraphs_run_together() {
+        // The second paragraph opens with an ideographic space at the left edge.
+        let u = unit_of(vec![
+            line_at("これは最初の段落の文で", 0.0, 0.0, 0),
+            line_at("ある。", 0.0, 12.0, 0),
+            line_at(" 次の段落はここから始", 0.0, 24.0, 0),
+            line_at("まり、続く。", 0.0, 36.0, 0),
+        ]);
+        let parts = split_paragraphs(vec![u], 10.0);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].lines.len(), 2);
+        // Even after a sentence that filled its line.
+        let u = unit_of(vec![
+            line_at("これは最初の段落の文で", 0.0, 0.0, 0),
+            line_at("あり、ここで終わった。", 0.0, 12.0, 0),
+            line_at(" 次の段落はここから始", 0.0, 24.0, 0),
+            line_at("まり、続く。", 0.0, 36.0, 0),
+        ]);
+        assert_eq!(split_paragraphs(vec![u], 10.0).len(), 2);
+        // A line set in without a typed blank still needs the line before it to stop short
+        // (a quotation or an equation set in from the edge).
+        let u = unit_of(vec![
+            line_at("これは最初の段落の文で", 0.0, 0.0, 0),
+            line_at("あり、ここで終わった。", 0.0, 12.0, 0),
+            line_at("次の段落はここから始", 10.0, 24.0, 0),
+            line_at("まり、続く。", 0.0, 36.0, 0),
+        ]);
+        assert_eq!(split_paragraphs(vec![u], 10.0).len(), 1);
+    }
+
+    #[test]
+    fn column_under_a_full_width_abstract() {
+        let block = |x0: f32, y0: f32, n: usize, chars: usize| unit_of((0..n).map(|k| line_at(&"a".repeat(chars), x0, y0 + k as f32 * 12.0, 0)).collect());
+        // An abstract over two columns, a paragraph and a last line in the left column,
+        // running text in the right one.
+        let units = vec![block(0.0, 0.0, 3, 50), block(0.0, 50.0, 4, 24), block(0.0, 100.0, 1, 23), block(260.0, 50.0, 6, 24)];
+        assert_eq!(column_width(&units, 2), Some(240.0));
+        // Without the right column, the abstract is the widest block over the line.
+        assert_eq!(column_width(&units[..3], 2), Some(500.0));
+        // A piece beside the line within its column (a formula's other part) does not
+        // turn the column's paragraph into a block over two columns.
+        let units = vec![block(0.0, 0.0, 4, 24), block(0.0, 60.0, 1, 5), block(100.0, 55.0, 2, 5)];
+        assert_eq!(column_width(&units, 1), Some(240.0));
+        // A block that starts well inside the line (a legend in a figure over its
+        // caption) is not the line's column.
+        assert_eq!(column_width(&[block(50.0, 0.0, 4, 14), block(0.0, 60.0, 1, 12)], 1), None);
+        // Nor is a block set in like the line elsewhere in the column, when the block
+        // right above the line starts at the edge (the source under a quotation).
+        let units = vec![block(0.0, 0.0, 4, 24), block(40.0, 60.0, 3, 18), block(0.0, 100.0, 4, 24), block(40.0, 150.0, 1, 18)];
+        assert_eq!(column_width(&units, 3), None);
+        // No running text over or under the line: nothing to measure it against.
+        assert_eq!(column_width(&[block(0.0, 0.0, 1, 10)], 0), None);
     }
 
     #[test]
