@@ -1,6 +1,6 @@
 //! OpenAI Chat Completions and compatible endpoints: OpenAI itself, OpenRouter,
-//! and any server with the same API (llama.cpp's llama-server, LM Studio,
-//! Ollama, vLLM, ...).
+//! the chat models of the PLaMo API, and any server with the same API
+//! (llama.cpp's llama-server, LM Studio, Ollama, vLLM, ...).
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
@@ -15,6 +15,8 @@ use crate::{Batch, Error, PROMPT_VERSION, SYSTEM_PROMPT, Translator};
 pub enum Flavor {
     OpenAi,
     OpenRouter,
+    /// The PLaMo API's chat models (PLaMo Prime).
+    Plamo,
     /// Any compatible endpoint; the key is optional.
     Custom,
 }
@@ -68,6 +70,10 @@ impl OpenAiCompat {
                 b.insert("max_tokens".into(), json!(32000));
                 b.insert("reasoning".into(), json!({"effort": "low"}));
             }
+            // Reasoning is off unless asked for; the limit is the model's maximum output.
+            Flavor::Plamo => {
+                b.insert("max_tokens".into(), json!(20480));
+            }
             Flavor::Custom => {
                 b.insert("max_tokens".into(), json!(16000));
             }
@@ -93,7 +99,8 @@ impl OpenAiCompat {
     }
 }
 
-fn error_message(body: &str) -> (String, String) {
+/// The message and code of an error response.
+pub(crate) fn error_message(body: &str) -> (String, String) {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let e = &v["error"];
     let msg = e["message"].as_str().or(v["message"].as_str()).unwrap_or(body).chars().take(300).collect();
@@ -106,6 +113,7 @@ impl Translator for OpenAiCompat {
         match self.flavor {
             Flavor::OpenAi => format!("openai-{}-v{PROMPT_VERSION}", self.model),
             Flavor::OpenRouter => format!("openrouter-{}-v{PROMPT_VERSION}", self.model),
+            Flavor::Plamo => format!("plamo-{}-v{PROMPT_VERSION}", self.model),
             Flavor::Custom => format!("custom-{}-{}-v{PROMPT_VERSION}", self.host(), self.model),
         }
     }
@@ -114,6 +122,7 @@ impl Translator for OpenAiCompat {
         match self.flavor {
             Flavor::OpenAi => format!("OpenAI API（{}）", self.model),
             Flavor::OpenRouter => format!("OpenRouter（{}）", self.model),
+            Flavor::Plamo => format!("PLaMo API（{}）", self.model),
             Flavor::Custom => format!("{}（{}）", self.host(), self.model),
         }
     }

@@ -93,7 +93,13 @@ pub struct TranslateManager {
 
 fn yen(usd: f64) -> String {
     let y = usd * JPY_PER_USD;
-    if y < 1.0 { "1 円未満".into() } else { format!("約 {:.0} 円", y) }
+    if y == 0.0 {
+        "無料".into()
+    } else if y < 1.0 {
+        "1 円未満".into()
+    } else {
+        format!("約 {:.0} 円", y)
+    }
 }
 
 impl TranslateManager {
@@ -144,6 +150,7 @@ impl TranslateManager {
             "openai" => "OpenAI",
             "anthropic" => "Anthropic",
             "openrouter" => "OpenRouter",
+            "plamo" => "PLaMo",
             _ => "互換サーバー",
         };
         if label.is_empty() {
@@ -211,6 +218,11 @@ impl TranslateManager {
         !matches!(self.dialog, Dialog::None) || self.settings_open
     }
 
+    /// The current model costs nothing (a free trial).
+    fn is_free(&self) -> bool {
+        providers::price_of(&self.settings.provider, &self.settings.model()) == Some((0.0, 0.0))
+    }
+
     /// Estimated cost of `chars` characters with the current model, in yen.
     fn estimate(&self, chars: usize) -> Option<String> {
         let price = providers::price_of(&self.settings.provider, &self.settings.model())?;
@@ -235,6 +247,7 @@ impl TranslateManager {
             Dialog::Large { doc, chars, .. } | Dialog::Confirm { doc, chars, .. } => (doc.clone(), *chars),
         };
         let estimate = self.estimate(chars);
+        let free = self.is_free();
         let can_hide = self.settings.large_notice_seen >= 1;
         let p = providers::provider(&self.settings.provider);
         let mut choice = None;
@@ -246,6 +259,7 @@ impl TranslateManager {
                     ui.heading(format!("長い文書です（約 {:.0} 万字）", chars as f64 / 10_000.0));
                     ui.add_space(4.0);
                     match &estimate {
+                        Some(_) if free => ui.label(format!("{summary} は無料で使えますが、翻訳には数分かかります。")),
                         Some(e) => ui.label(format!("API での翻訳は従量課金です。{summary} では、この文書に{e}かかる見込みです。時間も数分かかります。")),
                         None => ui.label("API での翻訳は従量課金で、時間も数分かかります。"),
                     };
@@ -436,7 +450,7 @@ impl TranslateManager {
                 .show_ui(ui, |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     for m in p.models {
-                        let cost = m.price.map(|pr| format!("　論文 1 本{}", yen(providers::estimate_usd(50_000, pr)))).unwrap_or_default();
+                        let cost = m.price.filter(|pr| *pr != (0.0, 0.0)).map(|pr| format!("　論文 1 本{}", yen(providers::estimate_usd(50_000, pr)))).unwrap_or_default();
                         ui.selectable_value(&mut model, m.id.to_string(), format!("{}{cost}", m.label));
                     }
                 });
@@ -449,7 +463,9 @@ impl TranslateManager {
             self.settings.models.insert(p.id.to_string(), model);
             self.test_result = None;
         }
-        if let Some(e) = self.estimate(50_000) {
+        if self.is_free() {
+            ui.weak("このモデルは無料で使えます。");
+        } else if let Some(e) = self.estimate(50_000) {
             ui.weak(format!("論文 1 本（5 万字）の費用の目安: {e}。定価からの概算です。"));
         }
         ui.add_space(4.0);
@@ -504,8 +520,8 @@ impl TranslateManager {
             return;
         }
         // A key of another service: save it there and switch, rather than store it in the wrong place.
-        let target = match providers::detect(&k) {
-            Some(other) if other != provider && provider != "custom" => {
+        let target = match providers::redirect(&k, provider) {
+            Some(other) => {
                 self.key_note = Some(format!("キーの形式から {} のキーと判断し、そちらに保存して切り替えました", providers::provider(other).label));
                 self.settings.provider = other.to_string();
                 other

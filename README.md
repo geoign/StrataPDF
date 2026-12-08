@@ -21,7 +21,7 @@ Windows 向けの PDF ビューア。Rust 製で、描画と解析のエンジ�
 - **コマンドラインでの変換**：`StrataPDF-cli.exe` がウィンドウを出さずに Markdown と HTML へ変換する（両形式の同時出力、OCR、LaTeX 化も可）
 - **その他**：表の取り出し（CSV / TSV）、画像の保存、印刷、縦書きテキストのコピー
 - **翻訳（実験的機能）**：テキスト表示の見開き対訳。送信先は Gemini、OpenAI、Anthropic、OpenRouter、
-  OpenAI 互換サーバー（ローカルの llama.cpp や LM Studio も可）から選ぶ
+  PLaMo、OpenAI 互換サーバー（ローカルの llama.cpp や LM Studio も可）から選ぶ
 
 設計方針：
 

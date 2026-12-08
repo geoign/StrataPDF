@@ -55,6 +55,12 @@ HTTP クライアントは OCR のモデル取得で使っている `ureq` を�
 - **Claude API**：プロンプトキャッシュの指定と JSON 出力の指定が OpenAI 互換口と異なるので、専用に書く
 - **DeepL API**：LLM ではない機械翻訳。文字数課金で、XML タグを保持する指定（`tag_handling`）がある。文脈と用語集の渡し方が LLM と異なる
 
+PLaMo API（Preferred Networks、2026-12-08 に追加）は OpenAI 互換だが、翻訳専用モデル（`plamo-3.0-translate`）は system の指示を受け付けず、1 回の要求で 1 つの文章だけを訳す。
+訳す言語、文体、文脈は `chat_template_kwargs` の `target_lang`、`form`、`context`、`glossary` で渡す。
+そこで段落ごとに 4 並列で送り、文書の冒頭（題名と要旨）を毎回 `context` に入れ、`form` は `plain`（だ・である調）にする。
+全角の英数字は半角にしてから送る（手元の評価で、全角の英語から無関係な訳が出た）。
+`glossary` は用語集ができればそのまま渡せる。汎用モデルの PLaMo 3.1 Prime は他の LLM と同じ JSON の一括指示で送る。
+
 ローカルのモデルは、まず llama.cpp のサーバを別に起動して OpenAI 互換口として呼ぶ。
 アプリの中で動かす場合は `llama-cpp-2`（llama.cpp の Rust バインディング）を Vulkan バックエンドで組み込むのが最も軽い（後述）。
 
@@ -105,6 +111,7 @@ Batch API を使うと単価は半額になるが、結果が返るまで最大 
 | Gemini 3.5 Flash-Lite（無料枠） | 無料 | 無料 | 公式の説明に「翻訳向けに最適化」。無料枠は 1 日 500 回との二次情報 |
 | Sakana Namazu API | $0.95 / $4.00 | 約 $0.11 | OpenAI 互換、JSON スキーマ対応。思考が既定で有効 |
 | OpenAI の廉価モデル | $0.10 / $0.50 | 約 $0.01 | 翻訳品質の評価が見つからない |
+| PLaMo 3.0 Translate | 60 円 / 250 円（税抜） | 約 10 円 | Standard プラン。段落ごとに冒頭の文脈を送り直すので入力は数倍になる。Trial 版は 2027-01-31 まで全プランで無料（2026-12-08 の公式料金表） |
 | DeepL API（Growth プラン） | 月 $26 で 100 万字込み | 枠内なら追加なし | 論文1本は約6万字。文脈指定の仕様は未確認 |
 | ローカル（PLaMo-2-translate、HY-MT1.5-7B など） | 電気代のみ | 推定 10〜15 分 | 8GB 級のノート PC 用 GPU での実測値はない |
 

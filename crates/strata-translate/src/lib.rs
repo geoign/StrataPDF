@@ -5,6 +5,7 @@
 pub mod anthropic;
 pub mod gemini;
 pub mod openai;
+pub mod plamo;
 pub mod providers;
 #[cfg(feature = "llama")]
 pub mod llama;

@@ -31,7 +31,7 @@ const fn m(id: &'static str, label: &'static str, price: Option<(f64, f64)>) -> 
     ModelPreset { id, label, price }
 }
 
-pub const PROVIDERS: [Provider; 5] = [
+pub const PROVIDERS: [Provider; 6] = [
     Provider {
         id: "gemini",
         label: "Google Gemini API",
@@ -102,6 +102,25 @@ pub const PROVIDERS: [Provider; 5] = [
         ],
     },
     Provider {
+        id: "plamo",
+        label: "PLaMo API（Preferred Networks）",
+        key_url: Some("https://console.platform.preferredai.jp/profile"),
+        steps: &[
+            "plamo.preferredai.jp/api の「無料で始める」からアカウントを作る（Free プランなら登録後すぐに使える）",
+            "コンソールのプロフィールのページで API キーを作成してコピーする",
+            "翻訳専用モデルの Trial 版は 2027 年 1 月 31 日まで、どのプランでも無料。製品版の PLaMo 3.0 Translate は Standard プラン（従量課金）で使える",
+        ],
+        env: "PLAMO_API_KEY",
+        needs_key: true,
+        privacy: "Standard プランでは、本文は学習に使われず、保存もされない（推論は国内で完結）。Free プランでは本文が保存され学習に使われるが、翻訳専用モデルの Trial 版は Free プランでも学習に使われない。",
+        // List prices in yen (60 / 250 per million tokens before tax) at 150 yen to the dollar.
+        models: &[
+            m("plamo-3.0-translate-trial", "PLaMo 3.0 Translate Trial（2027-01-31 まで無料）", Some((0.0, 0.0))),
+            m("plamo-3.0-translate", "PLaMo 3.0 Translate", Some((0.40, 1.67))),
+            m("plamo-3.1-prime", "PLaMo 3.1 Prime", Some((0.40, 1.67))),
+        ],
+    },
+    Provider {
         id: "custom",
         label: "OpenAI 互換のサーバー",
         key_url: None,
@@ -137,6 +156,16 @@ pub fn detect(key: &str) -> Option<&'static str> {
     }
 }
 
+/// The service to save a key under instead of `current`, when its format
+/// clearly belongs to another one. Never away from the custom endpoint (any key
+/// may be its own), and away from PLaMo only on a distinctive prefix: PLaMo keys
+/// have no documented format and might start with a plain `sk-` too.
+pub fn redirect(key: &str, current: &str) -> Option<&'static str> {
+    let other = detect(key)?;
+    let generic = other == "openai" && current == "plamo";
+    (other != current && current != "custom" && !generic).then_some(other)
+}
+
 /// The endpoint is on this machine: nothing leaves it.
 pub fn is_local(base: &str) -> bool {
     let host = base.split("://").nth(1).unwrap_or(base).split(['/', ':']).next().unwrap_or_default();
@@ -162,6 +191,7 @@ pub fn build(provider: &str, key: Option<String>, model: &str, base: &str) -> Ar
         "openai" => Arc::new(OpenAiCompat::new(Flavor::OpenAi, "https://api.openai.com/v1", key, model)),
         "anthropic" => Arc::new(crate::anthropic::Anthropic::new(key_s, model)),
         "openrouter" => Arc::new(OpenAiCompat::new(Flavor::OpenRouter, "https://openrouter.ai/api/v1", key, model)),
+        "plamo" => crate::plamo::build(key, model),
         "custom" => Arc::new(OpenAiCompat::new(Flavor::Custom, base, key, model)),
         _ => Arc::new(crate::gemini::Gemini::new(key_s, model)),
     }
@@ -177,6 +207,12 @@ mod tests {
         assert_eq!(detect("sk-or-v1-abc"), Some("openrouter"));
         assert_eq!(detect("sk-proj-abc"), Some("openai"));
         assert_eq!(detect("AIzaSyXYZ"), Some("gemini"));
+        assert_eq!(redirect("AIzaSyXYZ", "openai"), Some("gemini"));
+        assert_eq!(redirect("sk-proj-abc", "openai"), None);
+        assert_eq!(redirect("sk-abc", "plamo"), None);
+        assert_eq!(redirect("sk-ant-api03-xyz", "plamo"), Some("anthropic"));
+        assert_eq!(redirect("AIzaSyXYZ", "custom"), None);
+        assert_eq!(provider("plamo").models[0].id, "plamo-3.0-translate-trial");
         assert!(is_local("http://localhost:8080/v1"));
         assert!(is_local("http://127.0.0.1:1234/v1"));
         assert!(!is_local("https://api.example.com/v1"));

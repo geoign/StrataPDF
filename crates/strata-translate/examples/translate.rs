@@ -18,7 +18,7 @@ fn engine(spec: &str) -> Arc<dyn Translator> {
         let l = strata_translate::llama::Llama::load(spec, &dir.join(spec.file), gpu).unwrap();
         return Arc::new(l);
     }
-    // gemini / openai / anthropic / openrouter / custom: key from <PROVIDER>_API_KEY or the file in
+    // gemini / openai / anthropic / openrouter / plamo / custom: key from <PROVIDER>_API_KEY or the file in
     // <PROVIDER>_KEY_FILE; custom endpoint base URL from STRATA_BASE.
     let p = strata_translate::providers::provider(kind);
     let file_var = p.env.replace("_API_KEY", "_KEY_FILE");
