@@ -114,10 +114,11 @@ pub const PROVIDERS: [Provider; 6] = [
         needs_key: true,
         privacy: "Standard プランでは、本文は学習に使われず、保存もされない（推論は国内で完結）。Free プランでは本文が保存され学習に使われるが、翻訳専用モデルの Trial 版は Free プランでも学習に使われない。",
         // List prices in yen (60 / 250 per million tokens before tax) at 150 yen to the dollar.
+        // PLaMo 3.1 Prime is left out: in a test on a whole paper it put a paragraph's
+        // translation under the heading before it. It still works if typed in.
         models: &[
             m("plamo-3.0-translate-trial", "PLaMo 3.0 Translate Trial（2027-01-31 まで無料）", Some((0.0, 0.0))),
             m("plamo-3.0-translate", "PLaMo 3.0 Translate", Some((0.40, 1.67))),
-            m("plamo-3.1-prime", "PLaMo 3.1 Prime", Some((0.40, 1.67))),
         ],
     },
     Provider {

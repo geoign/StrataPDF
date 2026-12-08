@@ -191,7 +191,7 @@ OCR は `OcrEngine` トレイトで抽象化する。M3 ではローカルのエ
 
 - [x] テキスト表示の見開き翻訳ビュー T1（Gemini 無料枠、2026-09-29）。仕様と残りの段階は `docs/translation-view.md`
 - [x] 翻訳の送信先 5 種類（Gemini、OpenAI、Anthropic、OpenRouter、OpenAI 互換サーバー）、設定画面（キーは資格情報マネージャー、キー形式で送信先を判別、接続テスト、費用の目安）、10 万字超の文書に月額プラン経由を勧める通知。翻訳は実験的機能と明示（2026-09-29）
-- [x] 翻訳の送信先に PLaMo API（Preferred Networks）を追加。必要なのは API キーだけ。翻訳専用モデル（PLaMo 3.0 Translate と、2027-01-31 まで無料の Trial 版）は段落ごとに 4 並列で送り、文書の冒頭を `context`、である調を `form` で渡す。汎用の PLaMo 3.1 Prime は他の LLM と同じ JSON の一括指示で送る（2026-12-08）
+- [x] 翻訳の送信先に PLaMo API（Preferred Networks）を追加。必要なのは API キーだけ。翻訳専用モデル（PLaMo 3.0 Translate と、2027-01-31 まで無料の Trial 版）は段落ごとに 4 並列で送り、文書の冒頭を `context`、である調を `form` で渡す。汎用の PLaMo 3.1 Prime は、論文 1 本の試験で段落の訳を取り違えたので一覧に載せない（モデル ID を手で入れれば、他の LLM と同じ JSON の一括指示で送る）（2026-12-08）
 - [ ] ローカル翻訳モデル（llama.cpp）は評価で誤訳が多く見送り。コードは strata-translate の `llama` 機能に残す
 - [ ] 翻訳：用語集、行内の装飾（数式・上付き）を保つタグ置換、対訳の書き出し、段落ごとの訳し直し
 
