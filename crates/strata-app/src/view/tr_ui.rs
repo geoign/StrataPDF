@@ -22,7 +22,7 @@ pub struct TrState {
 struct Session {
     /// The reflow it was built for: a rebuilt reflow (after OCR) starts a new session.
     doc: Arc<ReflowDoc>,
-    /// Service, model and server it was started with.
+    /// Service, model, server and glossary it was started with.
     engine: String,
     job: Option<Job>,
 }
@@ -32,9 +32,11 @@ fn node_at(doc: &ReflowDoc, page: u32, y: f32) -> usize {
     doc.anchors.iter().position(|&(p, ay)| p + 1 > page || (p + 1 == page && ay >= y - 4.0)).unwrap_or(0)
 }
 
+/// What the session was started with: a change of service, model, server or
+/// glossary starts it again (translations already made come from the cache).
 fn engine_key(svc: &Services) -> String {
     let s = &svc.translate.settings;
-    format!("{}|{}|{}", s.provider, s.model(), s.custom_base)
+    format!("{}|{}|{}|{:016x}", s.provider, s.model(), s.custom_base, strata_translate::text_hash(&s.glossary))
 }
 
 impl DocView {
@@ -95,7 +97,9 @@ impl DocView {
         let stale = self.tr.session.as_ref().is_none_or(|s| !Arc::ptr_eq(&s.doc, &doc) || s.engine != want);
         if stale {
             let path = self.doc.info().path.clone();
-            let plan = Arc::new(strata_translate::plan(&doc));
+            let mut plan = strata_translate::plan(&doc);
+            plan.apply_glossary(&strata_translate::glossary::Glossary::parse(&svc.translate.settings.glossary).0);
+            let plan = Arc::new(plan);
             let chars: usize = plan.segments.iter().map(|s| s.text.chars().count()).sum();
             match svc.translate.engine(&path, chars) {
                 EngineState::Waiting => return,

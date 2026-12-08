@@ -4,6 +4,7 @@
 
 pub mod anthropic;
 pub mod gemini;
+pub mod glossary;
 pub mod openai;
 pub mod plamo;
 pub mod providers;
@@ -27,7 +28,9 @@ pub struct Segment {
     /// Index into `ReflowDoc::nodes`.
     pub node: usize,
     pub text: String,
-    /// Hash of `text`: the cache key, stable across re-layouts.
+    /// Glossary entries (source, Japanese) that occur in `text`.
+    pub terms: Vec<(String, String)>,
+    /// Hash of `text` and `terms`: the cache key, stable across re-layouts.
     pub hash: u64,
 }
 
@@ -45,6 +48,27 @@ impl Plan {
     pub fn nodes(&self) -> HashSet<usize> {
         self.segments.iter().map(|s| s.node).collect()
     }
+
+    /// Attach the glossary entries each segment contains. A segment with
+    /// entries gets a cache key of its own, so that changing an entry
+    /// retranslates only the segments that contain it.
+    pub fn apply_glossary(&mut self, glossary: &glossary::Glossary) {
+        for s in &mut self.segments {
+            s.terms = glossary.find(&s.text).into_iter().map(|t| (t.source.clone(), t.target.clone())).collect();
+            s.hash = segment_hash(&s.text, &s.terms);
+        }
+    }
+}
+
+fn segment_hash(text: &str, terms: &[(String, String)]) -> u64 {
+    if terms.is_empty() {
+        return text_hash(text);
+    }
+    let mut key = text.to_string();
+    for (s, t) in terms {
+        key.push_str(&format!("\u{1f}{s}\u{1e}{t}"));
+    }
+    text_hash(&key)
 }
 
 /// Stable 64-bit FNV-1a (the std hasher is not guaranteed stable across releases).
@@ -145,7 +169,7 @@ pub fn plan(doc: &ReflowDoc) -> Plan {
         if text.chars().filter(|c| c.is_alphabetic()).count() < 2 || is_japanese(&text) || is_mostly_symbols(&text) || looks_like_reference(&text) {
             continue;
         }
-        segments.push(Segment { node: i, hash: text_hash(&text), text });
+        segments.push(Segment { node: i, hash: text_hash(&text), text, terms: Vec::new() });
     }
     // The first ~1500 characters of running text (usually the abstract).
     let mut context = String::new();
@@ -165,6 +189,8 @@ pub struct Batch<'a> {
     pub context: &'a str,
     /// (node index, source text)
     pub items: Vec<(usize, &'a str)>,
+    /// Glossary entries (source, Japanese) that occur in the items.
+    pub glossary: Vec<(&'a str, &'a str)>,
 }
 
 #[derive(Clone, Debug)]
@@ -220,11 +246,19 @@ Return every id exactly once.";
 /// Bumped when the prompt changes, so that cached translations are redone.
 pub const PROMPT_VERSION: u32 = 2;
 
-/// The user message for LLM engines: title, context and the items as JSON.
+/// The user message for LLM engines: title, context, glossary and the items as JSON.
 pub fn user_prompt(batch: &Batch) -> String {
     let items: Vec<serde_json::Value> = batch.items.iter().map(|(id, t)| serde_json::json!({"id": id, "text": t})).collect();
+    let mut glossary = String::new();
+    if !batch.glossary.is_empty() {
+        glossary.push_str("Glossary chosen by the reader: wherever a term on the left occurs, translate it as given on the right.\n");
+        for (s, t) in &batch.glossary {
+            glossary.push_str(&format!("{s} → {t}\n"));
+        }
+        glossary.push('\n');
+    }
     format!(
-        "Document title: {}\n\nBeginning of the document (context for terminology only; do not translate it):\n{}\n\nTranslate these items into Japanese. Answer with JSON of the form {{\"items\": [{{\"id\": <id>, \"ja\": \"<translation>\"}}]}}:\n{}",
+        "Document title: {}\n\nBeginning of the document (context for terminology only; do not translate it):\n{}\n\n{glossary}Translate these items into Japanese. Answer with JSON of the form {{\"items\": [{{\"id\": <id>, \"ja\": \"<translation>\"}}]}}:\n{}",
         batch.title,
         batch.context,
         serde_json::json!({ "items": items })
@@ -435,7 +469,13 @@ fn run(plan: &Plan, store: &Store, engine: &dyn Translator, from: usize, cancel:
             n += 1;
         }
         let chunk: Vec<&Segment> = queue[..n].to_vec();
-        let batch = Batch { title: &plan.title, context: &plan.context, items: chunk.iter().map(|s| (s.node, s.text.as_str())).collect() };
+        let mut glossary: Vec<(&str, &str)> = Vec::new();
+        for (s, t) in chunk.iter().flat_map(|c| &c.terms) {
+            if !glossary.iter().any(|g| g.0 == s) {
+                glossary.push((s, t));
+            }
+        }
+        let batch = Batch { title: &plan.title, context: &plan.context, items: chunk.iter().map(|s| (s.node, s.text.as_str())).collect(), glossary };
         let mut attempts = 0;
         let result = loop {
             attempts += 1;
@@ -533,6 +573,56 @@ mod tests {
         let nodes: Vec<usize> = p.segments.iter().map(|s| s.node).collect();
         assert_eq!(nodes, vec![0, 1, 5, 6]);
         assert_eq!(p.segments[1].text, "Some text here.");
+    }
+
+    /// Answers every item and records the glossary of each request.
+    struct Recorder(parking_lot::Mutex<Vec<Vec<(String, String)>>>);
+
+    impl Translator for Recorder {
+        fn id(&self) -> String {
+            "recorder".into()
+        }
+        fn label(&self) -> String {
+            "recorder".into()
+        }
+        fn chunk_chars(&self) -> (usize, usize) {
+            (10_000, 10_000)
+        }
+        fn translate(&self, batch: &Batch, _cancel: &AtomicBool) -> Result<Vec<(usize, String)>, Error> {
+            self.0.lock().push(batch.glossary.iter().map(|(s, t)| (s.to_string(), t.to_string())).collect());
+            Ok(batch.items.iter().map(|(id, t)| (*id, format!("訳: {t}"))).collect())
+        }
+    }
+
+    #[test]
+    fn glossary_keys_and_requests() {
+        let doc = ReflowDoc {
+            nodes: vec![
+                Node::Paragraph { spans: sp("Vents at 900 m bsl along the wall.") },
+                Node::Paragraph { spans: sp("No terms in this one.") },
+                Node::Paragraph { spans: sp("Feeder dykes reach 1,200 m bsl.") },
+            ],
+            ..Default::default()
+        };
+        let mut p = plan(&doc);
+        let before: Vec<u64> = p.segments.iter().map(|s| s.hash).collect();
+        let (g, _) = glossary::Glossary::parse("bsl = 海面下\ndyke = 岩脈\nsill = シル");
+        p.apply_glossary(&g);
+        // Only the segments with entries get new cache keys.
+        assert_ne!(p.segments[0].hash, before[0]);
+        assert_eq!(p.segments[1].hash, before[1]);
+        assert_eq!(p.segments[2].terms, vec![("bsl".into(), "海面下".into()), ("dyke".into(), "岩脈".into())]);
+        // One request; its glossary is the union of the items' entries, each once.
+        let store = Store { map: RwLock::new(HashMap::new()), file: None };
+        let rec = Recorder(parking_lot::Mutex::new(Vec::new()));
+        let (tx, rx) = unbounded();
+        run(&p, &store, &rec, 0, &AtomicBool::new(false), &tx, &|| {});
+        assert!(rx.try_iter().any(|e| matches!(e, Event::Done)));
+        assert_eq!(*rec.0.lock(), vec![vec![("bsl".to_string(), "海面下".to_string()), ("dyke".to_string(), "岩脈".to_string())]]);
+        let batch = Batch { title: "T", context: "", items: vec![(0, "x")], glossary: vec![("bsl", "海面下")] };
+        assert!(user_prompt(&batch).contains("bsl → 海面下"));
+        let none = Batch { glossary: vec![], ..batch };
+        assert!(!user_prompt(&none).contains("Glossary"));
     }
 
     #[test]

@@ -82,8 +82,18 @@ impl PlamoTranslate {
         }
     }
 
-    fn body(&self, text: &str, title: &str, context: &str) -> Value {
+    /// The request for one text; `glossary` holds the batch's entries, of which
+    /// those that occur in `text` are sent.
+    fn body(&self, text: &str, title: &str, context: &str, glossary: &[(&str, &str)]) -> Value {
         let mut kwargs = json!({"target_lang": "ja", "form": "plain"});
+        let terms: Vec<Value> = glossary
+            .iter()
+            .filter(|(s, _)| crate::glossary::occurs(text, s))
+            .map(|(s, t)| json!({"source": prepare(s), "target": prepare(t)}))
+            .collect();
+        if !terms.is_empty() {
+            kwargs["glossary"] = Value::Array(terms);
+        }
         // The beginning of the document, for terminology (the API's `context`).
         if !context.trim().is_empty() {
             let c = if title.trim().is_empty() { context.trim().to_string() } else { format!("{}\n\n{}", title.trim(), context.trim()) };
@@ -97,9 +107,9 @@ impl PlamoTranslate {
         })
     }
 
-    fn one(&self, text: &str, title: &str, context: &str) -> Outcome {
+    fn one(&self, text: &str, batch: &Batch) -> Outcome {
         let failed = |message: String| Outcome::Failed { message, too_long: false };
-        let body = self.body(text, title, context);
+        let body = self.body(text, batch.title, batch.context, &batch.glossary);
         let resp = self
             .agent
             .post(format!("{}/chat/completions", self.base))
@@ -180,7 +190,7 @@ impl Translator for PlamoTranslate {
                         }
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&(id, text)) = todo.get(i) else { return };
-                        let r = self.one(text, batch.title, batch.context);
+                        let r = self.one(text, batch);
                         if let Outcome::Stop(e) = &r {
                             stop.lock().get_or_insert_with(|| e.clone());
                         }
@@ -236,14 +246,17 @@ mod tests {
     #[test]
     fn request_body() {
         let e = PlamoTranslate::new(BASE, "k".into(), "plamo-3.0-translate");
-        let b = e.body("Ｔｅｘｔ", "A title", "Abstract.");
+        let b = e.body("Ｔｅｘｔ at 900 m bsl", "A title", "Abstract.", &[("bsl", "海面下"), ("dyke", "岩脈")]);
         assert_eq!(b["messages"].as_array().unwrap().len(), 1);
         assert_eq!(b["messages"][0]["role"], "user");
-        assert_eq!(b["messages"][0]["content"], "Text");
+        assert_eq!(b["messages"][0]["content"], "Text at 900 m bsl");
+        assert_eq!(b["chat_template_kwargs"]["glossary"], json!([{"source": "bsl", "target": "海面下"}]));
         assert_eq!(b["chat_template_kwargs"]["target_lang"], "ja");
         assert_eq!(b["chat_template_kwargs"]["form"], "plain");
         assert_eq!(b["chat_template_kwargs"]["context"], "A title\n\nAbstract.");
-        assert!(e.body("x", "A title", "").get("chat_template_kwargs").unwrap().get("context").is_none());
+        let plain = e.body("x", "A title", "", &[]);
+        assert!(plain["chat_template_kwargs"].get("context").is_none());
+        assert!(plain["chat_template_kwargs"].get("glossary").is_none());
     }
 
     /// A server answering `[ja] <content>`, or 429 for the first request whose
@@ -298,7 +311,7 @@ mod tests {
         let base = mock();
         let e = PlamoTranslate::new(&base, "good".into(), "plamo-3.0-translate");
         let texts = ["one", "two", "busy three", "four", "five", "six"];
-        let batch = Batch { title: "T", context: "C", items: texts.iter().enumerate().map(|(i, t)| (i * 10, *t)).collect() };
+        let batch = Batch { title: "T", context: "C", items: texts.iter().enumerate().map(|(i, t)| (i * 10, *t)).collect(), glossary: vec![] };
         let cancel = AtomicBool::new(false);
         // The rate limit stops the round; what arrived is kept for the retry.
         match e.translate(&batch, &cancel) {

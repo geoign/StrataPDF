@@ -1,6 +1,7 @@
 //! translate <file> <engine> <out.html>
 //! engine: `<provider>:<model>` (see `engine`), or `llama:<model id>` with the `llama` feature.
 //! Writes a side-by-side HTML with the translations filled in, and prints timing.
+//! A glossary file (`source = 訳語` per line) can be given in STRATA_GLOSSARY.
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -40,7 +41,14 @@ fn main() {
             _ => {}
         }
     };
-    let plan = Arc::new(strata_translate::plan(&d));
+    let mut plan = strata_translate::plan(&d);
+    // Glossary file (`source = 訳語` per line) from STRATA_GLOSSARY.
+    if let Some(text) = std::env::var("STRATA_GLOSSARY").ok().and_then(|f| std::fs::read_to_string(f).ok()) {
+        let (g, bad) = strata_translate::glossary::Glossary::parse(&text);
+        eprintln!("glossary: {} terms, unreadable lines {bad:?}", g.terms.len());
+        plan.apply_glossary(&g);
+    }
+    let plan = Arc::new(plan);
     let chars: usize = plan.segments.iter().map(|s| s.text.len()).sum();
     eprintln!("{} nodes, {} segments, {chars} chars", d.nodes.len(), plan.segments.len());
     let eng = engine(&a[2]);

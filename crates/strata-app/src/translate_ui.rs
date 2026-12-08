@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{Id, RichText, Ui};
 use serde::{Deserialize, Serialize};
+use strata_translate::glossary::Glossary;
 use strata_translate::providers::{self, PROVIDERS};
 use strata_translate::{Batch, Translator};
 
@@ -33,6 +34,8 @@ pub struct TranslateSettings {
     /// How often the long-document notice has been shown.
     pub large_notice_seen: u32,
     pub large_notice_off: bool,
+    /// The user's glossary, as typed (`source = 訳語` per line).
+    pub glossary: String,
 }
 
 impl Default for TranslateSettings {
@@ -44,6 +47,7 @@ impl Default for TranslateSettings {
             no_confirm: Vec::new(),
             large_notice_seen: 0,
             large_notice_off: false,
+            glossary: String::new(),
         }
     }
 }
@@ -359,13 +363,21 @@ impl TranslateManager {
             self.test = None;
         }
         let mut open = true;
+        // The window takes the height of its content, up to nearly the screen's, and
+        // scrolls beyond (the glossary makes it tall). The room offered to the
+        // content is the window's remembered size, which never shrinks: hence a large
+        // default height, and an id other than the earlier "translate-settings"
+        // (whose remembered size, saved with the app's state, was the old content's).
         egui::Window::new("翻訳の設定（実験的機能）")
-            .id(Id::new("translate-settings"))
+            .id(Id::new("translate-settings-scroll"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .default_height(ctx.content_rect().height() - 80.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| self.settings_body(ui));
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.settings_body(ui));
+            });
         if !open {
             self.settings_open = false;
             // Opened because settings were missing: without them, give up.
@@ -472,6 +484,8 @@ impl TranslateManager {
         ui.label(RichText::new("送信先での扱い").strong());
         ui.add(egui::Label::new(RichText::new(p.privacy).weak()).wrap());
         ui.separator();
+        self.glossary_editor(ui);
+        ui.separator();
 
         // Connection test.
         ui.horizontal(|ui| {
@@ -484,7 +498,7 @@ impl TranslateManager {
                 std::thread::Builder::new()
                     .name("strata-translate-test".into())
                     .spawn(move || {
-                        let batch = Batch { title: "Connection test", context: "", items: vec![(0, TEST_TEXT)] };
+                        let batch = Batch { title: "Connection test", context: "", items: vec![(0, TEST_TEXT)], glossary: vec![] };
                         let r = engine
                             .translate(&batch, &AtomicBool::new(false))
                             .map_err(|e| e.to_string())
@@ -511,6 +525,33 @@ impl TranslateManager {
             }
             None => {}
         }
+    }
+
+    /// The glossary, shared by every service.
+    fn glossary_editor(&mut self, ui: &mut Ui) {
+        let (glossary, bad) = Glossary::parse(&self.settings.glossary);
+        let title = if glossary.is_empty() { "用語集".to_string() } else { format!("用語集（{} 語）", glossary.terms.len()) };
+        egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("tr-glossary").default_open(!glossary.is_empty()).show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    "1 行に 1 語、「原語 = 訳語」の形で書きます（表計算ソフトからタブ区切りで貼っても構いません）。どの送信先にも効き、段落に出てくる語だけが一緒に送られます。原語に大文字を含めると、大文字と小文字を区別します。",
+                )
+                .wrap(),
+            );
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.settings.glossary)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(6)
+                        .hint_text("bsl = 海面下\nasl = 海抜\ndyke = 岩脈"),
+                );
+            });
+            if !bad.is_empty() {
+                let lines: Vec<String> = bad.iter().map(|n| n.to_string()).collect();
+                ui.colored_label(egui::Color32::from_rgb(220, 150, 40), format!("{} 行目を読めません。「原語 = 訳語」の形にしてください", lines.join("、")));
+            }
+            ui.weak("書き換えると、その語を含む段落だけを訳し直します。ほかの段落は保存済みの訳を使います。");
+        });
     }
 
     fn save_key(&mut self, provider: &'static str) {
