@@ -259,13 +259,26 @@ pub fn plain_text(t: &str) -> String {
     if out.contains("''") {
         out = out.replace("''", "\"");
     }
-    if out.contains("^{") || out.contains("_{") {
+    if out.contains('^') || out.contains("_{") {
         out = tex_scripts(&out);
     }
     // (Letters for apostrophes, Hawaiʻi; the page has quotes.)
     out = out.replace('ʻ', "‘").replace('ʼ', "’");
-    // (Spaces between kanji or kana: a heading or a name set with its characters spaced out,
-    // "謝　辞", which NDLOCR reads without them.)
+    // (Full-width Latin letters, digits and signs, "ＮＡＴＯ（表１）", as NDLOCR writes them:
+    // the standard reading's text and searches find them. Not the wave dash, "120年～250年".)
+    if out.chars().any(|c| matches!(c, '\u{FF01}'..='\u{FF5D}' | '\u{3000}')) {
+        out = out
+            .chars()
+            .map(|c| match c {
+                '\u{FF01}'..='\u{FF5D}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                '\u{3000}' => ' ',
+                _ => c,
+            })
+            .collect();
+    }
+    // (Spaces next to kanji or kana: a heading or a name set with its characters spaced out,
+    // "謝　辞", or the space the type leaves around Latin letters and digits in Japanese,
+    // "MIV が P 層", which NDLOCR reads without.)
     if out.chars().any(char::is_whitespace) {
         let c: Vec<char> = out.chars().collect();
         let mut kept = String::with_capacity(out.len());
@@ -273,7 +286,7 @@ pub fn plain_text(t: &str) -> String {
         while i < c.len() {
             if c[i].is_whitespace() {
                 let e = i + c[i..].iter().take_while(|x| x.is_whitespace() && **x != '\n').count();
-                if e > i && i > 0 && e < c.len() && is_cjk(c[i - 1]) && is_cjk(c[e]) {
+                if e > i && i > 0 && e < c.len() && (japanese(c[i - 1]) || japanese(c[e])) {
                     i = e;
                     continue;
                 }
@@ -298,8 +311,8 @@ pub fn plain_text(t: &str) -> String {
     out
 }
 
-/// Superscripts and subscripts the model wrote outside a formula ("なかった^{8}.") as
-/// characters.
+/// Superscripts and subscripts the model wrote outside a formula ("なかった^{8}.",
+/// "km^3/yr", "^40Ar") as characters. (A subscript only in braces: "file_1" is a name.)
 fn tex_scripts(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -307,12 +320,17 @@ fn tex_scripts(s: &str) -> String {
         let sup = rest[i..].starts_with('^');
         out.push_str(&rest[..i]);
         let after = &rest[i + 1..];
+        let digits = after.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '+' | '-')).count();
         match (after.strip_prefix('{'), after.find('}')) {
             (Some(_), Some(j)) if j <= 12 => {
                 let g = &after[1..j];
                 let scripted: Option<String> = g.chars().map(|x| script_char(x, sup)).collect();
                 out.push_str(&scripted.unwrap_or_else(|| g.to_string()));
                 rest = &after[j + 1..];
+            }
+            _ if sup && digits > 0 && digits <= 4 => {
+                out.extend(after[..digits].chars().filter_map(|x| script_char(x, true)));
+                rest = &after[digits..];
             }
             _ => {
                 out.push_str(&rest[i..i + 1]);
@@ -767,15 +785,14 @@ const DOUBT_CJK: f32 = 4.0;
 /// Whether NDLOCR's character `n` stands for the model's `m`, read with `sure` (the
 /// model's margin and runner-up).
 fn keep_ndl(n: char, m: char, sure: (f32, char)) -> bool {
-    let (d, d_cjk) = doubt();
     // (The model writes old forms of kanji, 變 for 変, that the page does not have: NDLOCR
     // read the new one.)
     if shinjitai(m) == Some(n) {
         true
     } else if n.is_ascii_alphanumeric() && m.is_ascii_alphanumeric() {
-        sure.0 < d
+        sure.0 < DOUBT
     } else if is_cjk(n) && is_cjk(m) {
-        sure.0 < d_cjk
+        sure.0 < DOUBT_CJK
     } else {
         false
     }
@@ -794,13 +811,6 @@ fn shinjitai(c: char) -> Option<char> {
     map.get(&c).copied()
 }
 
-fn doubt() -> (f32, f32) {
-    // (tuning: STMK_DOUBT, STMK_DOUBT_CJK)
-    let v = |k: &str, d: f32| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
-    static D: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
-    *D.get_or_init(|| (v("STMK_DOUBT", DOUBT), v("STMK_DOUBT_CJK", DOUBT_CJK)))
-}
-
 /// Whether NDLOCR's character `n` is a Japanese bracket the model wrote as a square one
 /// (「 〔 as [), and NDLOCR's line has the other of the pair. (Not 〈 for <: NDLOCR reads ＜
 /// as 〈.)
@@ -813,6 +823,11 @@ fn japanese_bracket(n: char, m: char, line: &str) -> bool {
         _ => '\0',
     };
     latin(n) == m && PAIRS.iter().any(|&(o, c)| (n == o && line.contains(c)) || (n == c && line.contains(o)))
+}
+
+/// A leader of dots (in a contents page or an index), which the model shortens.
+fn leader(s: &[char]) -> bool {
+    s.iter().all(|&c| matches!(c, '.' | '．' | '…' | '‥'))
 }
 
 /// Whether characters are mostly a few repeated over and over ("ababa": two and a half
@@ -831,6 +846,10 @@ fn repeats(s: &[char]) -> bool {
 /// Runs of this many or more of NDLOCR's characters in a line that nothing in the model's
 /// text lines up with, between characters that do, are kept (a stretch the model left out).
 const GAP: usize = 8;
+/// A shorter run is kept where the model was unsure of what it wrote after it (its margin
+/// below this): it skipped a letter or a word ("magma|tic" for "magmastatic"). Not digits
+/// alone, which NDLOCR adds as often as the model leaves them out.
+const SKIPPED: f32 = 4.0;
 
 /// Per character of a block's plain text (see [`plain_text`]): the model's margin and
 /// runner-up ([`Block::margin`], [`Block::alt`]). Characters a formula became, and all of
@@ -851,7 +870,7 @@ fn plain_scores(b: &Block, text: &str) -> Vec<(f32, char)> {
     map.iter()
         .enumerate()
         .map(|(j, m)| match *m {
-            Some(i) if a[i] == t[j] => (b.margin[i], alt[i]),
+            Some(i) if fold(a[i]) == fold(t[j]) => (b.margin[i], alt[i]),
             _ => (f32::INFINITY, '\0'),
         })
         .collect()
@@ -1027,7 +1046,8 @@ fn split(lines: &[&str], text: &str, scores: &[(f32, char)]) -> Vec<(Option<Stri
         let mut last_i: Option<usize> = None;
         for c in text[spans[s].0..spans[e].1].chars() {
             if c.is_whitespace() {
-                chars.push((c, None));
+                // (A line break in the model's text: the lines are NDLOCR's.)
+                chars.push((' ', None));
                 continue;
             }
             // A stretch of the line the model left out (a run of NDLOCR's characters that
@@ -1035,21 +1055,15 @@ fn split(lines: &[&str], text: &str, scores: &[(f32, char)]) -> Vec<(Option<Stri
             // characters repeated, which NDLOCR made up ("研造研造研造").
             if let Some(i) = map[j].filter(|&i| owner_a[i] == k) {
                 if let Some(p) = last_i
-                    && i - p > GAP
-                    && !repeats(&a[p + 1..i])
+                    && i - p > 1
                 {
-                    if std::env::var_os("STMK_DEBUG").is_some() {
-                        eprintln!("GAP\t{}\t{}", lines[k], &lines[k][at_a[p].1..at_a[i].0]);
+                    let run = &a[p + 1..i];
+                    let keep = if i - p > GAP { !repeats(run) || leader(run) } else { leader(run) || (sure[j].0 < SKIPPED && !run.iter().all(char::is_ascii_digit)) };
+                    if keep {
+                        chars.extend(lines[k][at_a[p].1..at_a[i].0].chars().map(|x| (x, Some(x))));
                     }
-                    chars.extend(lines[k][at_a[p].1..at_a[i].0].chars().map(|x| (x, Some(x))));
                 }
                 last_i = Some(i);
-            }
-            if std::env::var_os("STMK_DEBUG").is_some()
-                && let Some(i) = map[j]
-                && a[i] != b[j]
-            {
-                eprintln!("SUB\t{}\t{}\t{}\t{}\t{}", lines[k], orig_a[i], c, sure[j].0, sure[j].1);
             }
             let c = match map[j] {
                 Some(i) if a[i] != b[j] && (keep_ndl(orig_a[i], c, sure[j]) || japanese_bracket(orig_a[i], c, lines[k])) => orig_a[i],
@@ -1084,6 +1098,15 @@ pub struct Merged {
     /// Lines of running text NDLOCR found that the model's text does not have: the model
     /// left something out.
     pub missing: usize,
+}
+
+/// A block's lines in the order they read: NDLOCR's, but vertical ones from right to left
+/// (NDLOCR has them from the top on a page that also has horizontal text, a table).
+fn in_order(mut members: Vec<usize>, lines: &[OcrLine]) -> Vec<usize> {
+    if members.iter().all(|&i| lines[i].vertical) {
+        members.sort_by(|&a, &b| center(&lines[b].bbox).0.total_cmp(&center(&lines[a].bbox).0));
+    }
+    members
 }
 
 fn center(b: &[f32; 4]) -> (f32, f32) {
@@ -1156,6 +1179,38 @@ fn recase(chars: &[(char, Option<char>)]) -> String {
     out.into_iter().collect()
 }
 
+/// The words of a text in capitals where NDLOCR's line has them in capitals (a word of three
+/// letters or more): [`recase`] for text that was not lined up with the line character by
+/// character (a table's cell, a line found in another block).
+fn capitals_of(ndl: &str, text: &str) -> String {
+    let words = |s: &str| -> Vec<String> { s.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| w.len() >= 3).map(str::to_string).collect() };
+    let caps: Vec<String> = words(ndl).into_iter().filter(|w| w.chars().all(|c| c.is_ascii_uppercase())).collect();
+    if caps.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let ordinary = word.chars().skip(1).all(|c| c.is_ascii_lowercase());
+        if word.len() >= 3 && ordinary && caps.iter().any(|c| c.eq_ignore_ascii_case(word)) {
+            out.push_str(&word.to_ascii_uppercase());
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphabetic() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 /// The edit distance of two strings of characters.
 fn distance(a: &[char], b: &[char]) -> usize {
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -1167,6 +1222,11 @@ fn distance(a: &[char], b: &[char]) -> usize {
         prev = cur;
     }
     prev[b.len()]
+}
+
+/// Kanji, kana and the Japanese forms of signs (、 「 ， ．).
+fn japanese(c: char) -> bool {
+    is_cjk(c) || matches!(c as u32, 0x3001..=0x303F | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65)
 }
 
 fn is_cjk(c: char) -> bool {
@@ -1279,7 +1339,7 @@ pub fn merge(ndl: &OcrPage, blocks: &[Block]) -> Merged {
     let mut added: Vec<(Option<usize>, Vec<OcrLine>)> = Vec::new();
     let mut last_line: Option<usize> = None;
     for (bi, b) in &texts {
-        let members: Vec<usize> = (0..lines.len()).filter(|&i| owner[i] == Some(*bi)).collect();
+        let members = in_order((0..lines.len()).filter(|&i| owner[i] == Some(*bi)).collect(), &ndl.lines);
         let text = plain_text(&b.contents);
         let scores = plain_scores(b, &text);
         if members.is_empty() {
@@ -1308,7 +1368,7 @@ pub fn merge(ndl: &OcrPage, blocks: &[Block]) -> Merged {
             let part = if *cov < 0.5 {
                 match relocate(&ndl.lines[i].text) {
                     Some(t) => {
-                        relocated = t;
+                        relocated = capitals_of(&ndl.lines[i].text, &t);
                         relocated.as_str()
                     }
                     None => continue,
@@ -1368,12 +1428,12 @@ pub fn merge(ndl: &OcrPage, blocks: &[Block]) -> Merged {
                 continue;
             }
             if let Some(t) = closest_cell(&l.text, &cells) {
-                lines[i].text = t;
+                lines[i].text = capitals_of(&l.text, &t);
             }
         }
     }
     for (bi, b, text) in &extra {
-        let members: Vec<usize> = (0..lines.len()).filter(|&i| owner[i] == Some(*bi)).collect();
+        let members = in_order((0..lines.len()).filter(|&i| owner[i] == Some(*bi)).collect(), &ndl.lines);
         if members.is_empty() {
             continue;
         }
@@ -1449,12 +1509,12 @@ mod tests {
 
     #[test]
     fn inline_formulas_become_characters() {
-        assert_eq!(plain_text(r"\(\mathrm{SiO}_{2}\) と \(10^{-3}\) Pa"), "SiO₂ と 10⁻³ Pa");
+        assert_eq!(plain_text(r"\(\mathrm{SiO}_{2}\) と \(10^{-3}\) Pa"), "SiO₂と10⁻³ Pa");
         assert_eq!(plain_text(r"\(\alpha = 0.5\,\mathrm{mm}\)"), "α = 0.5mm");
         assert_eq!(plain_text(r"\(\frac{a}{b}\)"), "a/b");
         assert_eq!(plain_text(r"\(x_{ij}\)"), "xij");
         assert_eq!(plain_text("no math"), "no math");
-        assert_eq!(plain_text(r"である．\(\Box\)"), "である．□");
+        assert_eq!(plain_text(r"である．\(\Box\)"), "である.□");
         assert_eq!(tex_text(r"V'=V_1\cup V_2\tag{3}"), "V'=V₁∪ V₂(3)");
         assert_eq!(plain_text(r"initial \(\textsuperscript{87}\)Sr"), "initial ⁸⁷Sr");
         assert_eq!(tex_text(r"\dot{\varepsilon}_4"), "ε\u{307}₄");
@@ -1462,8 +1522,11 @@ mod tests {
         assert_eq!(plain_text("Erup\u{AD}-"), "Erup-");
         assert_eq!(plain_text("31°37'57.7''N"), "31°37'57.7\"N");
         assert_eq!(plain_text("なかった^{8}). a_b"), "なかった⁸). a_b");
+        assert_eq!(plain_text("2 km^3/yr, ^40Ar-^39Ar, file_1, x^y"), "2 km³/yr, ⁴⁰Ar-³⁹Ar, file_1, x^y");
         assert_eq!(plain_text("Haughton⁽ᵃ⁾, Hawaiʻi"), "Haughtonᵃ, Hawai‘i");
-        assert_eq!(plain_text("VI．お　わ　り　に 鈴木 建夫 and 日本 Japan\n本\n文"), "VI．おわりに鈴木建夫 and 日本 Japan\n本\n文");
+        assert_eq!(plain_text("VI．お　わ　り　に 鈴木 建夫 and 日本 Japan\n本\n文"), "VI.おわりに鈴木建夫and日本Japan\n本\n文");
+        assert_eq!(plain_text("MIV が P 層 (鮮新世) に，Fig. 6 を"), "MIVがP層(鮮新世)に,Fig. 6を");
+        assert_eq!(plain_text("ＮＡＴＯ（表１）　西暦１２０年～２５０年"), "NATO(表1)西暦120年～250年");
         assert!(keep_ndl('変', '變', (9.0, '\0')));
     }
 
@@ -1478,6 +1541,8 @@ mod tests {
         assert_eq!(recase(&pair("McCaffrey doi", "McCaffrey Doi")), "McCaffrey doi");
         assert_eq!(recase(&pair("KiK-net mRNA", "KIK-net mRNA")), "KiK-net mRNA");
         assert_eq!(recase(&pair("SiO", "S_O")), "SiO");
+        assert_eq!(capitals_of("THORARINSSON (1954) and ROSE et al", "Thorarinsson (1954) and Rose et al."), "THORARINSSON (1954) and ROSE et al.");
+        assert_eq!(capitals_of("THE MgO", "the MgO"), "THE MgO");
     }
 
     #[test]
@@ -1489,6 +1554,20 @@ mod tests {
         assert!(r("・・・・"));
         assert!(!r("機構地震津波海域観測"));
         assert!(!r("abab"));
+    }
+
+    #[test]
+    fn leaders_and_letters_the_model_skipped_are_ndlocr_s() {
+        // An index: the model shortens the leader.
+        let p = split(&["石崎融思*………………………242,246"], "石崎融思*……242,246", &[]);
+        assert_eq!(p[0].0.as_deref(), Some("石崎融思*………………………242,246"));
+        // A rare word the model made a common one: NDLOCR's where the model was unsure.
+        let text = "the magmatic limit";
+        assert_eq!(split(&["the magmastatic limit"], text, &[]).remove(0).0.as_deref(), Some("the magmatic limit"));
+        let unsure = vec![(1.0, '\0'); text.chars().count()];
+        assert_eq!(split(&["the magmastatic limit"], text, &unsure).remove(0).0.as_deref(), Some("the magmastatic limit"));
+        // Not digits.
+        assert_eq!(split(&["in 19998 and"], "in 1998 and", &[(1.0, '\0'); 11]).remove(0).0.as_deref(), Some("in 1998 and"));
     }
 
     #[test]
@@ -1543,7 +1622,7 @@ mod tests {
             &[block("title", [95.0, 95.0, 905.0, 124.0], "3.3. 反応速度と亀裂パターンの変化"), block("text", [95.0, 132.0, 905.0, 180.0], "本研究では、マトリックスの反応を調べた。")],
         );
         let t: Vec<&str> = m.page.lines.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(t, ["3.3. 反応速度と亀裂パター", "ンの変化本研究では、マトリッ", "クスの反応を調べた。"]);
+        assert_eq!(t, ["3.3.反応速度と亀裂パター", "ンの変化本研究では、マトリッ", "クスの反応を調べた。"]);
         // The model leaving out a reference number.
         let ndl = page(vec![line("[28] I. C. Wright, J. A. Gamble, \"Southern", [100.0, 100.0, 900.0, 120.0])]);
         let m = merge(&ndl, &[block("text", [95.0, 95.0, 905.0, 124.0], "I. C. Wright, J. A. Gamble, “Southern")]);
