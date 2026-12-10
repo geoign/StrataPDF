@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 directories = "6"
+encoding_rs = "0.8"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 log = "0.4"

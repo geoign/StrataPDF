@@ -4866,6 +4866,7 @@ name = "strata-ocr"
 version = "0.2.13"
 dependencies = [
  "directories",
+ "encoding_rs",
  "env_logger",
  "hex",
  "image",

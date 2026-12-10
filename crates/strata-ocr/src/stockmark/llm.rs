@@ -16,7 +16,7 @@ use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::{LlamaBackendDevice, LlamaBackendDeviceType, list_llama_ggml_backend_devices};
 use parking_lot::Mutex;
 
-use super::{MMPROJ_FILE, MODEL_FILE, Reading, parse, read_page};
+use super::{MMPROJ_FILE, MODEL_FILE, Reading, Scores, parse_scored, read_page};
 use crate::models::ModelSet;
 use crate::ndl::NdlOcr;
 use crate::{Device, OcrEngine, OcrError, OcrPage};
@@ -188,6 +188,8 @@ impl StockmarkOcr {
         let mut batch = LlamaBatch::new(1, 1);
         let mut tokens: Vec<LlamaToken> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
+        let mut scores = Scores::default();
+        let mut alt_piece: Vec<u8> = Vec::new();
         let (mut complete, mut looped) = (false, false);
         while tokens.len() < MAX_NEW {
             let tok = sampler.sample(&ctx, -1);
@@ -196,8 +198,16 @@ impl StockmarkOcr {
                 complete = true;
                 break;
             }
+            // How sure the model was: the margin of the token's logit over the runner-up's.
+            let (margin, alt) = runner_up(ctx.get_logits_ith(-1), tok.0 as usize);
+            alt_piece.clear();
+            vocab.token_to_piece_into(LlamaToken(alt as i32), &mut alt_piece, false, None);
+            scores.margin.push(margin);
+            scores.alt.push(String::from_utf8_lossy(&alt_piece).into_owned());
             tokens.push(tok);
+            let before = bytes.len();
             vocab.token_to_piece_into(tok, &mut bytes, false, None);
+            scores.byte_token.resize(bytes.len().max(before), (tokens.len() - 1) as u32);
             if tokens.len().is_multiple_of(16) && looping(&tokens) {
                 looped = true;
                 break;
@@ -208,7 +218,9 @@ impl StockmarkOcr {
             ctx.decode(&mut batch).map_err(|e| err(&e))?;
         }
         let raw = String::from_utf8_lossy(&bytes);
-        let blocks = parse(&raw, width, height);
+        // (Bytes that are not UTF-8 move the text against the scores.)
+        let scored = matches!(raw, std::borrow::Cow::Borrowed(_)).then_some(&scores);
+        let blocks = parse_scored(&raw, scored, width, height);
         log::debug!(
             "Stockmark-OCR: {w}x{h}, {} tokens in {:.1} s, {} blocks{}{}",
             tokens.len(),
@@ -219,6 +231,18 @@ impl StockmarkOcr {
         );
         Ok(Reading { blocks, complete, looped })
     }
+}
+
+/// The logit margin of token `tok` over the best other token, and that token.
+fn runner_up(logits: &[f32], tok: usize) -> (f32, usize) {
+    let (mut best, mut at) = (f32::NEG_INFINITY, 0);
+    for (i, &l) in logits.iter().enumerate() {
+        if i != tok && l > best {
+            best = l;
+            at = i;
+        }
+    }
+    (logits.get(tok).map_or(0.0, |&l| l - best), at)
 }
 
 impl OcrEngine for StockmarkOcr {

@@ -14,6 +14,9 @@ fn main() {
     let mut pages = 0;
     for line in std::fs::read_to_string(&a[1]).unwrap().lines().filter(|l| !l.trim().is_empty()) {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if std::env::var_os("STMK_DEBUG").is_some() {
+            eprintln!("PAGE\t{}", v["image"].as_str().unwrap_or(""));
+        }
         let ndl: OcrPage = serde_json::from_value(v["ndl"].clone()).unwrap();
         let readings: Vec<Reading> = serde_json::from_value(v["readings"].clone()).unwrap();
         let page = if readings.is_empty() {
