@@ -4,7 +4,9 @@
 //! bounding boxes in image pixels. Model files are downloaded on first use
 //! (see [`models`]). The local engine is a Rust port of NDLOCR-Lite (National
 //! Diet Library, CC BY 4.0): DEIM layout detection plus PARSeq line recognition,
-//! strong on Japanese including vertical text.
+//! strong on Japanese including vertical text. The accurate engine ([`stockmark`],
+//! the `stockmark` feature) reads the page with Stockmark-OCR, a small vision-language
+//! model run in llama.cpp, and puts its text on NDLOCR-Lite's lines.
 //!
 //! Remote engines (an HTTP VLM endpoint, cloud APIs) are a planned extension:
 //! they only need another `OcrEngine` implementation.
@@ -14,6 +16,7 @@ pub mod layout;
 pub mod models;
 pub mod ndl;
 mod order;
+pub mod stockmark;
 
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +135,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn better_readings_are_kept() {
+        assert!(rereads(stockmark::ENGINE, ndl::ENGINE));
+        assert!(rereads(ndl::ENGINE, "NDLOCR-Lite 1.0"));
+        assert!(!rereads(ndl::ENGINE, stockmark::ENGINE));
+        assert!(!rereads(ndl::ENGINE, ndl::ENGINE));
+        assert!(rereads(stockmark::ENGINE, "Stockmark-OCR Q8_0 + NDLOCR-Lite 2.0.0 r0"));
+    }
+
+    #[test]
     fn boxes_of_a_turned_page_go_back() {
         // A 100 × 200 page read turned 90° clockwise (200 × 100): a box near the
         // turned page's top left lies near the page's bottom left.
@@ -166,6 +178,28 @@ impl From<ort::Error> for OcrError {
     fn from(e: ort::Error) -> Self {
         OcrError::Inference(e.to_string())
     }
+}
+
+/// How good a reading by `engine` is, to choose between two readings of one page: the
+/// current accurate engine, an older version of it, the current NDLOCR-Lite, anything
+/// older.
+pub fn engine_rank(engine: &str) -> u8 {
+    if engine == stockmark::ENGINE {
+        3
+    } else if stockmark::is_stockmark(engine) {
+        2
+    } else if engine == ndl::ENGINE {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether `engine` is to read again a page that `cached` read: one read by another
+/// engine, unless that reading is the better one (the accurate engine's reading is kept
+/// when the standard engine runs).
+pub fn rereads(engine: &str, cached: &str) -> bool {
+    cached != engine && engine_rank(cached) <= engine_rank(engine)
 }
 
 pub trait OcrEngine: Send + Sync {

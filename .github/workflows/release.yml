@@ -16,6 +16,12 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      # llama.cpp (the accurate OCR): the Vulkan SDK its GPU module is built against, the
+      # Release configuration (the shader generator of the Vulkan backend installs only
+      # with it), and MSBuild custom build steps one at a time (see tools/msbuild).
+      VULKAN_SDK_VERSION: 1.4.357.0
+      LLAMA_LIB_PROFILE: Release
+      CustomAfterMicrosoftCommonTargets: ${{ github.workspace }}\tools\msbuild\serial-custom-build.targets
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +36,17 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about
+
+      - name: Install the Vulkan SDK
+        shell: pwsh
+        run: |
+          $v = $env:VULKAN_SDK_VERSION
+          $exe = "$env:RUNNER_TEMP\vulkansdk.exe"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/vulkansdk-windows-X64-$v.exe" -OutFile $exe
+          Start-Process $exe -ArgumentList '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -NoNewWindow
+          if (-not (Test-Path "C:\VulkanSDK\$v\Bin\glslc.exe")) { throw 'Vulkan SDK not installed' }
+          "VULKAN_SDK=C:\VulkanSDK\$v" | Out-File -Append $env:GITHUB_ENV
+          "C:\VulkanSDK\$v\Bin" | Out-File -Append $env:GITHUB_PATH
 
       - name: Build
         run: cargo build --release --locked -p strata-app -p strata-cli
@@ -50,6 +67,14 @@ jobs:
           if (-not $dml) { $dml = Get-ChildItem "$env:LOCALAPPDATA\ort.pyke.io" -Recurse -Filter DirectML.dll | Select-Object -First 1 }
           if (-not $dml) { throw 'DirectML.dll not found' }
           Copy-Item $dml.FullName "$out\DirectML.dll"
+
+          # llama.cpp of the accurate OCR (put in target\release by strata-ocr's build
+          # script): its libraries next to the program, the GPU (Vulkan) and CPU modules
+          # in ggml-backends\, loaded at run time.
+          foreach ($dll in 'llama.dll', 'mtmd.dll', 'ggml.dll', 'ggml-base.dll') { Copy-Item "target\release\$dll" $out }
+          New-Item -ItemType Directory -Force "$out\ggml-backends" | Out-Null
+          Copy-Item target\release\ggml-backends\*.dll "$out\ggml-backends"
+          if (-not (Test-Path "$out\ggml-backends\ggml-vulkan.dll")) { throw 'ggml-vulkan.dll not built' }
 
           Copy-Item LICENSE "$out\LICENSE.txt"
           Copy-Item tools\about\NOTICES-NATIVE.txt "$out\NOTICES-NATIVE.txt"

@@ -59,7 +59,11 @@ OPTIONS:
         --page-markers        HTML: show page numbers in the margin
         --ocr <SCOPE>         off (default), needed (pages without a text layer),
                               scans (also replace other programs' OCR text), all
-        --ocr-device <DEV>    gpu (default, DirectML; falls back to CPU) or cpu
+        --ocr-engine <E>      standard (default): NDLOCR-Lite, a few seconds a page.
+                              accurate: Stockmark-OCR on NDLOCR-Lite's lines, fewer
+                              misreadings and dropped lines; 5-20 s a page on a GPU,
+                              1-2 minutes on the CPU
+        --ocr-device <DEV>    gpu (default; falls back to CPU) or cpu
         --latex               Convert display formulas to LaTeX (Pix2Text MFR)
         --no-layout           Do not use the layout model (heuristics only)
         --keep-headers        Keep running heads, footers and page numbers
@@ -71,7 +75,9 @@ OPTIONS:
 
 NOTES:
     - OCR (NDLOCR-Lite, Japanese and English, vertical text) and --latex download their
-      models on first use into %LOCALAPPDATA%\\StrataPDF\\data\\models. OCR results are
+      models on first use into %LOCALAPPDATA%\\StrataPDF\\data\\models (the accurate
+      OCR about 1 GB more). The standard OCR uses the GPU through DirectML, the
+      accurate one through Vulkan. OCR results are
       cached per file and shared with the StrataPDF app; text the app already OCRed is
       used even with --ocr off.
     - Without --ocr, scanned pages come out as page images; a warning names how many.
@@ -112,6 +118,7 @@ struct Args {
     page_markers: bool,
     ocr: Option<OcrScope>,
     device: Device,
+    engine: OcrKind,
     latex: bool,
     layout: bool,
     keep_headers: bool,
@@ -164,6 +171,7 @@ fn parse(argv: Vec<OsString>) -> Result<Option<Args>, String> {
         page_markers: false,
         ocr: None,
         device: Device::Gpu,
+        engine: OcrKind::Standard,
         latex: false,
         layout: true,
         keep_headers: false,
@@ -250,6 +258,7 @@ fn parse(argv: Vec<OsString>) -> Result<Option<Args>, String> {
                     v => return Err(format!("--ocr-device: unknown device '{v}' (gpu, cpu)")),
                 }
             }
+            "--ocr-engine" => a.engine = OcrKind::parse(&value("standard or accurate")?)?,
             "--latex" => a.latex = true,
             "--no-layout" => a.layout = false,
             "--keep-headers" => a.keep_headers = true,
@@ -326,6 +335,25 @@ fn wildcard(p: &[char], s: &[char]) -> bool {
 
 // ------------------------------------------------------------------ engines
 
+/// Which OCR to run (`--ocr-engine`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OcrKind {
+    /// NDLOCR-Lite.
+    Standard,
+    /// Stockmark-OCR on NDLOCR-Lite's lines.
+    Accurate,
+}
+
+impl OcrKind {
+    pub(crate) fn parse(v: &str) -> Result<OcrKind, String> {
+        match v {
+            "standard" | "ndlocr" => Ok(OcrKind::Standard),
+            "accurate" | "stockmark" => Ok(OcrKind::Accurate),
+            v => Err(format!("--ocr-engine: unknown engine '{v}' (standard, accurate)")),
+        }
+    }
+}
+
 /// Models loaded on first need and kept for the following inputs.
 #[derive(Default)]
 pub(crate) struct Engines {
@@ -334,12 +362,25 @@ pub(crate) struct Engines {
 }
 
 impl Engines {
-    pub(crate) fn ocr(&mut self, device: Device, quiet: bool) -> Result<Arc<dyn OcrEngine>, String> {
+    pub(crate) fn ocr(&mut self, device: Device, kind: OcrKind, quiet: bool) -> Result<Arc<dyn OcrEngine>, String> {
         if let Some(e) = &self.ocr {
             return Ok(e.clone());
         }
-        let set = install_set("ndlocr-lite", quiet)?;
-        let e: Arc<dyn OcrEngine> = Arc::new(strata_ocr::ndl::NdlOcr::load(&set, device).map_err(|e| format!("OCR model: {e}"))?);
+        let ndl = install_set("ndlocr-lite", quiet)?;
+        let e: Arc<dyn OcrEngine> = match kind {
+            OcrKind::Standard => Arc::new(strata_ocr::ndl::NdlOcr::load(&ndl, device).map_err(|e| format!("OCR model: {e}"))?),
+            #[cfg(feature = "stockmark")]
+            OcrKind::Accurate => {
+                let set = install_set(strata_ocr::stockmark::SET_ID, quiet)?;
+                let e = strata_ocr::stockmark::StockmarkOcr::load(&set, &ndl, device).map_err(|e| format!("OCR model: {e}"))?;
+                if !quiet {
+                    eprintln!("accurate OCR (Stockmark-OCR) on {}", e.device());
+                }
+                Arc::new(e)
+            }
+            #[cfg(not(feature = "stockmark"))]
+            OcrKind::Accurate => return Err("this build has no accurate OCR (built without the 'stockmark' feature)".into()),
+        };
         self.ocr = Some(e.clone());
         Ok(e)
     }
@@ -389,7 +430,7 @@ fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<
     let t = std::time::Instant::now();
 
     if let Some(scope) = a.ocr {
-        let engine = engines.ocr(a.device, a.quiet)?;
+        let engine = engines.ocr(a.device, a.engine, a.quiet)?;
         for ev in doc.run_ocr(scope, engine, Arc::new(AtomicBool::new(false))) {
             match ev {
                 OcrEvent::Progress { done, total } if tty => eprint!("\r  OCR {done}/{total} pages"),

@@ -18,6 +18,16 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 ureq = "3"
+# Stockmark-OCR (the "accurate" OCR) runs in llama.cpp. The ggml backends are modules
+# loaded at run time (ggml-backends\ next to the program): GPU through Vulkan where it
+# is available, otherwise the CPU variant that suits the processor.
+llama-cpp-2 = { version = "=0.1.161", optional = true, default-features = false, features = ["mtmd", "dynamic-backends", "vulkan"] }
+# Only for its build output (DEP_LLAMA_ROOT): build.rs puts the llama.cpp DLLs next to
+# the program.
+llama-cpp-sys-2 = { version = "=0.1.161", optional = true, default-features = false }
+
+[features]
+stockmark = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
 
 [dev-dependencies]
 env_logger = "0.11"

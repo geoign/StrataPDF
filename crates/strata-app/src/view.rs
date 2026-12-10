@@ -1002,7 +1002,9 @@ impl DocView {
         }
     }
 
-    fn ocr_menu(&mut self, ui: &mut Ui) {
+    /// `engine`: name of the chosen OCR engine (pages read by an older or a less accurate
+    /// one count as outdated).
+    fn ocr_menu(&mut self, ui: &mut Ui, engine: &str) {
         use strata_core::ocr::OcrScope;
         let busy = self.ocr_job.is_some() || self.ocr_request.is_some();
         ui.menu_button(if busy { "OCR…" } else { "OCR" }, |ui| {
@@ -1030,9 +1032,9 @@ impl DocView {
             if n > 0 {
                 ui.separator();
                 ui.weak(format!("OCR 済み {n} ページ（キャッシュ済み）"));
-                let old = self.doc.ocr_store().outdated(strata_ocr::ndl::ENGINE);
+                let old = self.doc.ocr_store().outdated(engine);
                 if old > 0 {
-                    ui.weak(format!("うち {old} ページは旧バージョンの OCR")).on_hover_text("上のメニューでもう一度 OCR すると、新しいモデルで読み直す");
+                    ui.weak(format!("うち {old} ページは別の方式か旧バージョンの OCR")).on_hover_text("上のメニューでもう一度 OCR すると、いま選んでいる方式で読み直す");
                 }
                 if ui.add_enabled(self.doc.info().is_pdf && self.save_job.is_none(), egui::Button::new("検索可能な PDF として保存…"))
                     .on_hover_text("OCR 結果を透明なテキスト層として埋め込む。暗号は外れます")
@@ -1143,7 +1145,7 @@ impl DocView {
                     }
                 }
                 ui.separator();
-                self.ocr_menu(ui);
+                self.ocr_menu(ui, svc.ocr.engine_name());
             });
         });
     }
@@ -1162,7 +1164,7 @@ impl DocView {
         if self.pending_copy {
             self.copy_selection(ui.ctx());
         }
-        self.toolbar(ui);
+        self.toolbar(ui, svc.ocr.engine_name());
         if self.annot.bar {
             self.annot_toolbar(ui);
         }
@@ -1181,7 +1183,8 @@ impl DocView {
         self.table_dialog(&ctx);
     }
 
-    fn toolbar(&mut self, ui: &mut Ui) {
+    /// `ocr_engine`: name of the chosen OCR engine (for the OCR menu).
+    fn toolbar(&mut self, ui: &mut Ui, ocr_engine: &str) {
         egui::Panel::top(Id::new(("toolbar", self.id))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1252,7 +1255,7 @@ impl DocView {
                     self.goto_page(p, None);
                 }
                 ui.separator();
-                self.ocr_menu(ui);
+                self.ocr_menu(ui, ocr_engine);
                 self.table_toolbar_button(ui);
                 if ui.selectable_label(self.annot.bar, "注釈・編集").on_hover_text("文字・付箋・画像・図形・マーカーを書き込む (Ctrl+V で画像を貼り付け)").clicked() {
                     self.annot.bar = !self.annot.bar;

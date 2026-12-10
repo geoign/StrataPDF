@@ -24,6 +24,7 @@ StrataPDF-cli.exe convert paper.pdf                     # -> paper.md + paper_fi
 StrataPDF-cli.exe convert paper.pdf --to md,html        # Markdown and HTML at once
 StrataPDF-cli.exe convert *.pdf --to both -o out        # many files (wildcards expanded by the program)
 StrataPDF-cli.exe convert scan.pdf --ocr needed         # OCR pages without a text layer (Japanese OK)
+StrataPDF-cli.exe convert scan.pdf --ocr needed --ocr-engine accurate   # the accurate OCR (Stockmark-OCR)
 StrataPDF-cli.exe convert paper.pdf --latex             # display formulas as LaTeX
 StrataPDF-cli.exe convert paper.pdf --stdout -q         # Markdown on stdout
 StrataPDF-cli.exe check *.pdf --json                    # which PDFs lack a usable text layer
@@ -38,6 +39,9 @@ Things to know:
   Exit status: 0 ok, 1 some input failed, 2 usage error.
 - Without `--ocr`, scanned pages stay images and stderr warns how many. OCR and `--latex`
   download their models on first use (into `%LOCALAPPDATA%\StrataPDF\data\models`).
+- `--ocr-engine accurate` (also for `ocr`) reads with Stockmark-OCR in llama.cpp on NDLOCR-Lite's
+  lines: fewer misreadings and dropped lines, but 5-20 s a page on a GPU (Vulkan) and 1-2 minutes
+  on the CPU, and about 1 GB of models on first use. The standard engine is a few seconds a page.
 - `ocr` writes the OCR text into the PDF as an invisible layer plus StrataPDF's OCR record
   (`/PieceInfo /StrataPDF`), so the file never needs OCR again; other programs' poor OCR
   text is taken out first, only if the page then looks exactly the same. Use `-o DIR` to

@@ -12,7 +12,7 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use parking_lot::Mutex;
 
@@ -171,7 +171,9 @@ impl Llama {
         if std::env::var("STRATA_LLAMA_PROMPT").is_ok() {
             eprintln!("--- prompt ---\n{prompt}\n--------------");
         }
-        let tokens = self.model.str_to_token(&prompt, AddBos::Never).map_err(|e| Error::Other(e.to_string()))?;
+        let vocab = self.model.vocab();
+        // (The prompt carries its own special tokens: parsed, none added.)
+        let tokens = vocab.tokenize(prompt.as_bytes(), false, true);
         // Japanese output takes at most a few tokens per source token; cap runaway repetition.
         let max_new = (tokens.len() * 3 + 64).min(4096);
         let n_ctx = (tokens.len() + max_new + 16) as u32;
@@ -208,12 +210,10 @@ impl Llama {
             }
             let tok = sampler.sample(&ctx, idx);
             sampler.accept(tok);
-            if self.model.is_eog_token(tok) {
+            if vocab.is_eog(tok) {
                 break;
             }
-            if let Ok(b) = self.model.token_to_piece_bytes(tok, 64, false, None) {
-                out.extend_from_slice(&b);
-            }
+            vocab.token_to_piece_into(tok, &mut out, false, None);
             batch.clear();
             batch.add(tok, pos, &[0], true).map_err(|e| Error::Other(e.to_string()))?;
             pos += 1;

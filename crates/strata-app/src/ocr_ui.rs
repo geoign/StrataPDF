@@ -6,8 +6,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{Id, Ui};
+use serde::{Deserialize, Serialize};
 use strata_core::ocr::{Device, OcrEngine, models};
 use strata_ocr::formula::FormulaEngine;
+
+/// The OCR the user chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OcrChoice {
+    /// NDLOCR-Lite.
+    #[default]
+    Standard,
+    /// Stockmark-OCR on NDLOCR-Lite's lines: more accurate, several times slower.
+    Accurate,
+}
 
 enum State<T: ?Sized> {
     Idle,
@@ -17,11 +28,11 @@ enum State<T: ?Sized> {
     Ready(Arc<T>),
 }
 
-type Loader<T> = Arc<dyn Fn(&models::ModelSet, Device) -> Result<Arc<T>, String> + Send + Sync>;
+type Loader<T> = Arc<dyn Fn(&[models::ModelSet], Device) -> Result<Arc<T>, String> + Send + Sync>;
 
-/// One downloadable model set and the engine built from it.
+/// The downloadable model sets an engine needs and the engine built from them.
 pub struct ModelSlot<T: ?Sized + Send + Sync + 'static> {
-    set_id: &'static str,
+    set_ids: &'static [&'static str],
     state: State<T>,
     loader: Loader<T>,
     pub device: Device,
@@ -31,16 +42,16 @@ pub struct ModelSlot<T: ?Sized + Send + Sync + 'static> {
 }
 
 impl<T: ?Sized + Send + Sync + 'static> ModelSlot<T> {
-    fn new(set_id: &'static str, device: Device, loader: Loader<T>) -> Self {
-        ModelSlot { set_id, state: State::Idle, loader, device, waiting: false, declined: false }
+    fn new(set_ids: &'static [&'static str], device: Device, loader: Loader<T>) -> Self {
+        ModelSlot { set_ids, state: State::Idle, loader, device, waiting: false, declined: false }
     }
 
-    fn set(&self) -> models::ModelSet {
-        models::set(self.set_id).expect("built-in model set")
+    fn sets(&self) -> Vec<models::ModelSet> {
+        self.set_ids.iter().map(|id| models::set(id).expect("built-in model set")).collect()
     }
 
     pub fn is_installed(&self) -> bool {
-        self.set().is_installed()
+        self.sets().iter().all(|s| s.is_installed())
     }
 
     /// The engine if ready; otherwise starts download (after confirmation) or loading.
@@ -80,11 +91,11 @@ impl<T: ?Sized + Send + Sync + 'static> ModelSlot<T> {
 
     fn start_loading(&mut self, ctx: &egui::Context) {
         let (tx, rx) = unbounded();
-        let (set, device, loader, c) = (self.set(), self.device, self.loader.clone(), ctx.clone());
+        let (sets, device, loader, c) = (self.sets(), self.device, self.loader.clone(), ctx.clone());
         std::thread::Builder::new()
             .name("strata-model-load".into())
             .spawn(move || {
-                let _ = tx.send(loader(&set, device));
+                let _ = tx.send(loader(&sets, device));
                 c.request_repaint();
             })
             .ok();
@@ -92,8 +103,8 @@ impl<T: ?Sized + Send + Sync + 'static> ModelSlot<T> {
     }
 
     fn start_download(&mut self, ctx: &egui::Context) {
-        let set = self.set();
-        let total = set.total_size();
+        let sets = self.sets();
+        let total = sets.iter().map(|s| s.total_size()).sum();
         let done = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = unbounded();
@@ -101,11 +112,20 @@ impl<T: ?Sized + Send + Sync + 'static> ModelSlot<T> {
         std::thread::Builder::new()
             .name("strata-model-download".into())
             .spawn(move || {
-                let r = models::install(&set, &|n, _| {
-                    d.store(n, Ordering::Relaxed);
-                    cx.request_repaint();
-                }, &c)
-                .map_err(|e| e.to_string());
+                // (Progress over all the sets: files already there count as done.)
+                let mut base = 0;
+                let mut r = Ok(());
+                for set in &sets {
+                    r = models::install(set, &|n, _| {
+                        d.store(base + n, Ordering::Relaxed);
+                        cx.request_repaint();
+                    }, &c)
+                    .map_err(|e| e.to_string());
+                    if r.is_err() {
+                        break;
+                    }
+                    base += set.total_size();
+                }
                 let _ = tx.send(r);
                 cx.request_repaint();
             })
@@ -152,14 +172,19 @@ impl<T: ?Sized + Send + Sync + 'static> ModelSlot<T> {
         let err = self.poll(ctx);
         match &self.state {
             State::Confirm => {
-                let set = self.set();
+                let sets: Vec<models::ModelSet> = self.sets().into_iter().filter(|s| !s.is_installed()).collect();
                 let mut decision = None;
-                egui::Modal::new(Id::new(("model-download", self.set_id))).show(ctx, |ui: &mut Ui| {
+                egui::Modal::new(Id::new(("model-download", self.set_ids[0]))).show(ctx, |ui: &mut Ui| {
                     ui.set_width(460.0);
                     ui.heading("モデルのダウンロード");
-                    ui.label(format!("{}\n容量 {:.0} MB・ライセンス {}", set.title, set.total_size() as f64 / 1e6, set.license));
-                    ui.hyperlink(&set.source);
-                    ui.label(format!("保存先: {}", set.dir().display()));
+                    for set in &sets {
+                        ui.label(format!("{}\n容量 {:.0} MB・ライセンス {}", set.title, set.total_size() as f64 / 1e6, set.license));
+                        ui.hyperlink(&set.source);
+                    }
+                    if sets.len() > 1 {
+                        ui.label(format!("合計 {:.0} MB", sets.iter().map(|s| s.total_size()).sum::<u64>() as f64 / 1e6));
+                    }
+                    ui.label(format!("保存先: {}", models::model_root().display()));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("ダウンロードする").clicked() {
@@ -183,9 +208,9 @@ impl<T: ?Sized + Send + Sync + 'static> ModelSlot<T> {
             State::Downloading { done, total, cancel, .. } => {
                 let frac = done.load(Ordering::Relaxed) as f32 / (*total).max(1) as f32;
                 let cancel = cancel.clone();
-                let title = self.set().title;
+                let title = self.sets().into_iter().map(|s| s.title).collect::<Vec<_>>().join("\n");
                 egui::Window::new("モデルをダウンロード中")
-                    .id(Id::new(("model-dl", self.set_id)))
+                    .id(Id::new(("model-dl", self.set_ids[0])))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -215,42 +240,83 @@ impl<T: ?Sized + Send + Sync + 'static> ModelSlot<T> {
     }
 }
 
+/// The model sets of the accurate OCR: Stockmark-OCR, and NDLOCR-Lite for the lines.
+const ACCURATE_SETS: &[&str] = &[strata_ocr::stockmark::SET_ID, "ndlocr-lite"];
+
 /// OCR and formula engines shared by all tabs.
 pub struct OcrManager {
+    /// The standard OCR (NDLOCR-Lite); also reads the cells of tables.
     pub ocr: ModelSlot<dyn OcrEngine>,
+    /// The accurate OCR (Stockmark-OCR on NDLOCR-Lite's lines).
+    pub accurate: ModelSlot<dyn OcrEngine>,
     pub formula: ModelSlot<dyn FormulaEngine>,
+    choice: OcrChoice,
 }
 
 impl OcrManager {
-    pub fn new(device: Device) -> OcrManager {
+    pub fn new(device: Device, choice: OcrChoice) -> OcrManager {
         let ocr_loader: Loader<dyn OcrEngine> =
-            Arc::new(|set, dev| strata_ocr::ndl::NdlOcr::load(set, dev).map(|e| Arc::new(e) as Arc<dyn OcrEngine>).map_err(|e| e.to_string()));
+            Arc::new(|sets, dev| strata_ocr::ndl::NdlOcr::load(&sets[0], dev).map(|e| Arc::new(e) as Arc<dyn OcrEngine>).map_err(|e| e.to_string()));
+        #[cfg(feature = "stockmark")]
+        let accurate_loader: Loader<dyn OcrEngine> = Arc::new(|sets, dev| {
+            strata_ocr::stockmark::StockmarkOcr::load(&sets[0], &sets[1], dev).map(|e| Arc::new(e) as Arc<dyn OcrEngine>).map_err(|e| e.to_string())
+        });
+        #[cfg(not(feature = "stockmark"))]
+        let accurate_loader: Loader<dyn OcrEngine> = Arc::new(|_, _| Err("この版には高精度 OCR が入っていません".into()));
         let formula_loader: Loader<dyn FormulaEngine> =
-            Arc::new(|set, _| strata_ocr::formula::Pix2TextMfr::load(set).map(|e| Arc::new(e) as Arc<dyn FormulaEngine>).map_err(|e| e.to_string()));
-        OcrManager { ocr: ModelSlot::new("ndlocr-lite", device, ocr_loader), formula: ModelSlot::new("pix2text-mfr", Device::Cpu, formula_loader) }
+            Arc::new(|sets, _| strata_ocr::formula::Pix2TextMfr::load(&sets[0]).map(|e| Arc::new(e) as Arc<dyn FormulaEngine>).map_err(|e| e.to_string()));
+        OcrManager {
+            ocr: ModelSlot::new(&["ndlocr-lite"], device, ocr_loader),
+            accurate: ModelSlot::new(ACCURATE_SETS, device, accurate_loader),
+            formula: ModelSlot::new(&["pix2text-mfr"], Device::Cpu, formula_loader),
+            choice: if strata_ocr::stockmark::AVAILABLE { choice } else { OcrChoice::Standard },
+        }
     }
 
+    /// The engine of the chosen OCR, if ready; otherwise starts its download (after
+    /// confirmation) or loading.
     pub fn engine(&mut self, ctx: &egui::Context) -> Option<Arc<dyn OcrEngine>> {
-        self.ocr.engine(ctx)
+        match self.choice {
+            OcrChoice::Standard => self.ocr.engine(ctx),
+            OcrChoice::Accurate => self.accurate.engine(ctx),
+        }
+    }
+
+    /// Name of the chosen engine in OCR records.
+    pub fn engine_name(&self) -> &'static str {
+        match self.choice {
+            OcrChoice::Standard => strata_ocr::ndl::ENGINE,
+            OcrChoice::Accurate => strata_ocr::stockmark::ENGINE,
+        }
+    }
+
+    pub fn set_choice(&mut self, c: OcrChoice) {
+        self.choice = c;
+        if c == OcrChoice::Accurate {
+            self.accurate.declined = false;
+        }
     }
 
     pub fn set_device(&mut self, d: Device) {
         self.ocr.device = d;
         self.ocr.reset();
+        self.accurate.device = d;
+        self.accurate.reset();
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<String> {
         let a = self.ocr.ui(ctx);
-        let b = self.formula.ui(ctx);
-        a.or(b)
+        let b = self.accurate.ui(ctx);
+        let c = self.formula.ui(ctx);
+        a.or(b).or(c)
     }
 
     pub fn status(&self) -> Option<&'static str> {
-        self.ocr.status().or(self.formula.status())
+        self.ocr.status().or(self.accurate.status()).or(self.formula.status())
     }
 
-    /// A dialog of either slot is showing (native child windows must hide).
+    /// A dialog of any slot is showing (native child windows must hide).
     pub fn dialog_open(&self) -> bool {
-        self.ocr.busy() || self.formula.busy()
+        self.ocr.busy() || self.accurate.busy() || self.formula.busy()
     }
 }

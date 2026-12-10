@@ -31,5 +31,11 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gd
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 wry = "0.57"
 
+[features]
+# The accurate OCR (Stockmark-OCR in llama.cpp). Building it needs CMake, LLVM (libclang)
+# and the Vulkan SDK; see README.md.
+default = ["stockmark"]
+stockmark = ["strata-ocr/stockmark"]
+
 [build-dependencies]
 winresource = "0.1"

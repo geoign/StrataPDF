@@ -53,6 +53,14 @@ if ($packaged) {
     $dml = Get-Item "$target\DirectML.dll"
     if ($dml.LinkType) { $dml = Get-Item ($dml.Target | Select-Object -First 1) }
     Copy-Item $dml.FullName "$Dest\DirectML.dll" -Force
+    # 高精度 OCR（llama.cpp）のライブラリと、GPU（Vulkan）・CPU のモジュール（ggml-backends\）。
+    foreach ($dll in 'llama.dll', 'mtmd.dll', 'ggml.dll', 'ggml-base.dll') {
+        if (Test-Path "$target\$dll") { Copy-Item "$target\$dll" "$Dest\$dll" -Force }
+    }
+    if (Test-Path "$target\ggml-backends") {
+        New-Item -ItemType Directory -Force "$Dest\ggml-backends" | Out-Null
+        Copy-Item "$target\ggml-backends\*.dll" "$Dest\ggml-backends" -Force
+    }
     # テキスト表示に同梱するフォント（取得済みなら再取得しない）。
     & (Join-Path $PSScriptRoot 'fetch-fonts.ps1') -Dest "$Dest\fonts"
     @"

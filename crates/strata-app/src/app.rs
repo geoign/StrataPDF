@@ -35,6 +35,8 @@ pub struct Settings {
     /// GPU memory for cached tiles.
     pub tile_budget_mb: usize,
     pub ocr_device: strata_core::ocr::Device,
+    /// Standard (NDLOCR-Lite) or accurate (Stockmark-OCR) OCR.
+    pub ocr_engine: crate::ocr_ui::OcrChoice,
     /// Convert display formulas to LaTeX in the text view.
     pub formula_latex: bool,
     /// Font size of the text view relative to the default.
@@ -56,6 +58,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             tile_budget_mb: 1024,
             ocr_device: strata_core::ocr::Device::Gpu,
+            ocr_engine: crate::ocr_ui::OcrChoice::Standard,
             formula_latex: true,
             text_scale: 1.0,
             text_fonts: Default::default(),
@@ -138,6 +141,7 @@ impl StrataApp {
         let waker: Waker = Arc::new(move || wctx.request_repaint());
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(2).clamp(2, 16);
         let settings_device = settings.ocr_device;
+        let settings_ocr_engine = settings.ocr_engine;
         let settings_translate = settings.translate.clone();
         let (open_tx, open_rx) = unbounded();
         let (msg_tx, msg_rx) = unbounded();
@@ -174,7 +178,7 @@ impl StrataApp {
             fullscreen: false,
             title: String::new(),
             waker,
-            ocr: crate::ocr_ui::OcrManager::new(settings_device),
+            ocr: crate::ocr_ui::OcrManager::new(settings_device, settings_ocr_engine),
             translate: crate::translate_ui::TranslateManager::new(settings_translate),
             confirm_close: None,
             confirm_quit: false,
@@ -476,9 +480,22 @@ impl StrataApp {
                         apply_theme(ui.ctx(), t);
                     }
                     ui.separator();
+                    ui.label("OCR の方式");
+                    let mut c = self.settings.ocr_engine;
+                    ui.radio_value(&mut c, crate::ocr_ui::OcrChoice::Standard, "標準（NDLOCR-Lite）").on_hover_text("速い。1 ページ数秒");
+                    ui.add_enabled_ui(strata_ocr::stockmark::AVAILABLE, |ui| {
+                        ui.radio_value(&mut c, crate::ocr_ui::OcrChoice::Accurate, "高精度（Stockmark-OCR）").on_hover_text(
+                            "誤読と読み落としが少ない。1 ページ 5〜20 秒（GPU）、1〜2 分（CPU）。初回に約 1 GB をダウンロード",
+                        );
+                    });
+                    if c != self.settings.ocr_engine {
+                        self.settings.ocr_engine = c;
+                        self.ocr.set_choice(c);
+                    }
                     ui.label("OCR の実行装置");
                     let mut d = self.settings.ocr_device;
-                    ui.radio_value(&mut d, strata_core::ocr::Device::Gpu, "GPU（DirectML、使えなければ CPU）");
+                    ui.radio_value(&mut d, strata_core::ocr::Device::Gpu, "GPU（使えなければ CPU）")
+                        .on_hover_text("標準の OCR は DirectML、高精度の OCR は Vulkan で GPU を使う");
                     ui.radio_value(&mut d, strata_core::ocr::Device::Cpu, "CPU");
                     if d != self.settings.ocr_device {
                         self.settings.ocr_device = d;

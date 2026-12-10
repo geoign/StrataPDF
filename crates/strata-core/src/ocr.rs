@@ -441,8 +441,9 @@ impl OcrStore {
     }
 
     /// Take in the OCR records written into the pages of a PDF (`save_searchable_pdf`).
-    /// A record fills a page the cache lacks, and replaces a cached page read by other
-    /// models. Not written to the cache: the file itself keeps them.
+    /// A record fills a page the cache lacks, and replaces a cached page it reads better
+    /// than ([`strata_ocr::engine_rank`]). Not written to the cache: the file itself keeps
+    /// them.
     pub(crate) fn load_embedded(&self, pdf: &mupdf::pdf::PdfDocument) {
         let n = pdf.page_count().unwrap_or(0).max(0);
         let mut pages = self.pages.write();
@@ -450,7 +451,7 @@ impl OcrStore {
             let Some(rec) = read_record(pdf, p) else { continue };
             let replace = match pages.get(&(p as u32)) {
                 None => true,
-                Some(c) => c.engine != rec.engine && rec.engine == strata_ocr::ndl::ENGINE,
+                Some(c) => strata_ocr::engine_rank(&rec.engine) > strata_ocr::engine_rank(&c.engine),
             };
             if replace {
                 pages.insert(p as u32, Arc::new(rec));
@@ -470,9 +471,10 @@ impl OcrStore {
         self.len() == 0
     }
 
-    /// Pages read by another engine, or by this one with other models.
+    /// Pages `engine` would read again: read by an older version, or by an engine that
+    /// reads less well ([`strata_ocr::rereads`]).
     pub fn outdated(&self, engine: &str) -> usize {
-        self.pages.read().values().filter(|p| p.engine != engine).count()
+        self.pages.read().values().filter(|p| strata_ocr::rereads(engine, &p.engine)).count()
     }
 
     /// Bumped whenever a page is added.
@@ -554,7 +556,7 @@ pub enum OcrEvent {
 }
 
 /// OCR the pages of `scope` that `store` has not read with this engine (pages read by
-/// another one, or by older models, are read again), reporting through `on`; `Done`
+/// older models or by a less accurate engine are read again), reporting through `on`; `Done`
 /// is not sent when cancelled. Returns the pages read. Blocking.
 pub fn ocr_document(
     path: &Path,
@@ -568,7 +570,7 @@ pub fn ocr_document(
     let (eng, _) = open_engine(path, password).map_err(|e| e.to_string())?;
     let n = eng.page_count().map_err(|e| e.to_string())?.max(0) as u32;
     let pages: Vec<(u32, bool)> = (0..n)
-        .filter(|&p| store.get(p).is_none_or(|r| r.engine != engine.name()))
+        .filter(|&p| store.get(p).is_none_or(|r| strata_ocr::rereads(engine.name(), &r.engine)))
         .filter_map(|p| ocr_wanted(&eng, p, scope).map(|forced| (p, forced)))
         .collect();
     let total = pages.len();

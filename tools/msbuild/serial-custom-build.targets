@@ -1,0 +1,19 @@
+<!--
+  Imported into every MSBuild project of the llama.cpp build through the environment
+  variable CustomAfterMicrosoftCommonTargets (set in the release workflow and in the local
+  .cargo/config.toml; see README.md).
+
+  llama.cpp's Vulkan backend sets CMake policy CMP0147, which lets Visual Studio run custom
+  build steps in parallel. The steps of the ExternalProject that builds vulkan-shaders-gen
+  then run out of order on a fresh build ("Not a file: .../cmake_install.cmake", MSB8066).
+  Running custom build steps one at a time keeps their order; compiling stays parallel.
+-->
+<Project>
+  <Target Name="StrataSerialCustomBuild" BeforeTargets="CustomBuild">
+    <ItemGroup>
+      <CustomBuild>
+        <BuildInParallel>false</BuildInParallel>
+      </CustomBuild>
+    </ItemGroup>
+  </Target>
+</Project>

@@ -108,9 +108,11 @@ impl DocView {
     }
 
     pub(super) fn poll_table(&mut self, ctx: &egui::Context, ocr: &mut crate::ocr_ui::OcrManager) {
+        // (Cells are read by the standard OCR whichever is chosen: they are short, and the
+        // accurate one reads a whole page at a time.)
         self.table.ocr = ocr.ocr.ready();
         if let Some((page, region)) = self.table.needs_ocr
-            && let Some(e) = ocr.engine(ctx)
+            && let Some(e) = ocr.ocr.engine(ctx)
         {
             self.table.needs_ocr = None;
             self.start_table(page, region, Some(e));
@@ -136,7 +138,7 @@ impl DocView {
             Err(e) if e == "OCR_REQUIRED" => {
                 self.status = "この範囲には文字がないため OCR します…".into();
                 self.table.needs_ocr = Some((page, region));
-                if let Some(e) = ocr.engine(ctx) {
+                if let Some(e) = ocr.ocr.engine(ctx) {
                     self.table.needs_ocr = None;
                     self.start_table(page, region, Some(e));
                 }

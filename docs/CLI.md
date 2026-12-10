@@ -14,6 +14,7 @@ StrataPDF-cli.exe convert paper.pdf                    # paper.md と paper_file
 StrataPDF-cli.exe convert paper.pdf --to md,html       # Markdown と HTML を同時に
 StrataPDF-cli.exe convert *.pdf --to both -o out       # フォルダー内の PDF をまとめて
 StrataPDF-cli.exe convert scan.pdf --ocr needed        # 文字の層がないページを OCR してから
+StrataPDF-cli.exe convert scan.pdf --ocr needed --ocr-engine accurate   # 高精度の OCR で
 StrataPDF-cli.exe convert paper.pdf --stdout           # Markdown を標準出力へ
 StrataPDF-cli.exe check *.pdf                          # OCR が要る PDF を探す
 StrataPDF-cli.exe ocr *.pdf --in-place                 # OCR を PDF に書き込む
@@ -73,7 +74,8 @@ Markdown では、ページの始まりを `<!-- page N -->` というコメン�
 | `--theme <auto\|light\|dark>` | HTML の配色。既定の `auto` は OS の設定に従う |
 | `--page-markers` | HTML の余白にページ番号を出す |
 | `--ocr <off\|needed\|scans\|all>` | OCR の範囲。既定は `off` |
-| `--ocr-device <gpu\|cpu>` | OCR を動かす装置。既定の `gpu` は DirectML を使い、使えなければ CPU に戻る |
+| `--ocr-engine <standard\|accurate>` | OCR の方式。既定の `standard` は NDLOCR-Lite、`accurate` は高精度の Stockmark-OCR（次節） |
+| `--ocr-device <gpu\|cpu>` | OCR を動かす装置。既定の `gpu` は GPU を使い、使えなければ CPU に戻る |
 | `--latex` | 表示数式を LaTeX に変換する（Pix2Text MFR） |
 | `--no-layout` | レイアウト解析モデルを使わず、規則だけで組む |
 | `--keep-headers` | 柱・フッター・ページ番号を残す |
@@ -86,6 +88,18 @@ Markdown では、ページの始まりを `<!-- page N -->` というコメン�
 `--ocr` の範囲は三つある。`needed` は文字の層がないページだけを読む。`scans` は他のプログラムが付けた
 OCR の文字も置き換える。`all` はすべてのページを読む。OCR は NDLOCR-Lite の移植で、日本語と縦書きに対応する。
 
+`--ocr-engine accurate` を付けると、高精度の OCR を使う。小さな視覚言語モデル Stockmark-OCR
+（ストックマーク、Apache-2.0）がページを段落ごとに読み、その文字を NDLOCR-Lite が見つけた行に割り当てる。
+行の位置・見出しや図の区別・柱の判定は NDLOCR-Lite のまま、文字だけがより正確になる。論文のページを
+文字の層と比べた試験では、読み落としを含む文字の誤り率が、横書きの和文で 2.3% から 1.5%、英文で 2.3% から
+1.3% に下がった（読み落としが大きく減る。縦書きはほぼ変わらない）。1 ページに GPU で 5〜20 秒、CPU では
+1〜2 分かかる（文字の多いページほど長い。標準の OCR は数秒）。GPU は Vulkan で使い、独立した GPU が
+あればそれを、なければ内蔵 GPU を選ぶ。
+モデルが段落の一部を読み落としたときは NDLOCR-Lite の行で補い、2 行以上落としたページは
+画像を少し小さくして読み直す。図・表・数式の中の文字は NDLOCR-Lite の読みを使う。
+高精度で読んだページは、のちに標準の OCR を実行しても読み直さない。標準で読んだページは、
+高精度を指定すると読み直す。
+
 `--ocr off` のままスキャンのページがあると、そのページは画像として残り、警告がページ数を示す。
 スキャンページに他のプログラムが付けた OCR の文字層があり、その品質が低いと判定したときは、
 警告が `--ocr scans` を勧める（文字層は置き換えない限りそのまま使う）。
@@ -96,6 +110,7 @@ OCR の文字も置き換える。`all` はすべてのページを読む。OCR 
 
 OCR と `--latex` のモデルは、初めて使うときに GitHub と Hugging Face から
 `%LOCALAPPDATA%\StrataPDF\data\models` に取得する。取得中は標準エラー出力に大きさを示す。
+高精度の OCR のモデル（約 1 GB）は https://huggingface.co/geoign/Stockmark-OCR-GGUF から取得する。
 
 ## 終了コード
 
@@ -129,7 +144,8 @@ StrataPDF-cli.exe ocr papers\*.pdf --in-place          # 元のファイルを�
 最後に、`ocr` が何をするか（`-> ocr --scope needed` など）か、何も要らなければ `ok` を出す。
 他の OCR の品質は、テキスト表示の判定（英文 4%・和文 1% を超える誤認識）と同じである。
 
-`ocr` は、読むべきページを NDLOCR-Lite で読み、その文字を見えないテキスト層として PDF に書き込む。
+`ocr` は、読むべきページを NDLOCR-Lite（`--ocr-engine accurate` なら Stockmark-OCR）で読み、
+その文字を見えないテキスト層として PDF に書き込む。
 どの PDF リーダーでも検索とコピーができるようになる。各ページには StrataPDF の OCR の記録
 （`/PieceInfo /StrataPDF`）も入れるので、StrataPDF は次に開いたとき読み直さない。ファイルを移しても
 名前を変えても同じである。ページの画像は変えない。表・図・地図の中の文字（セル、ラベル、地名）も
@@ -145,7 +161,8 @@ StrataPDF-cli.exe ocr papers\*.pdf --in-place          # 元のファイルを�
   除いたあともページの見た目が一字も変わらないこと（描き直して比べる）を確かめてから採る。
   見た目が変わるときは除かずに残し、`kept_hidden` に数える。
 - OCR が文字を見つけなかったページ（図だけのページなど）には記録だけを入れる。
-- 読み終えたページは飛ばすので、もう一度実行しても何もしない。
+- 読み終えたページは飛ばすので、もう一度実行しても何もしない。ただし `--ocr-engine accurate` では、
+  標準の OCR で読んだページを読み直す。
 - `--in-place` は元のファイルを置き換え、更新時刻は元のまま残す。新しいファイルを隣に書いて、
   開けること・ページ数が同じこと・書き込んだページが読めることを確かめてから置き換える。
   `-o <フォルダー>` は変わる入力だけを同じ名前で書き出す。どちらか一方を必ず指定する。
@@ -155,7 +172,7 @@ StrataPDF-cli.exe ocr papers\*.pdf --in-place          # 元のファイルを�
 （`written`・`ok`＝何も要らない・`unchanged`＝読むページがなかった）、`ocr_pages`（読んだページ数）、
 `layer_pages`（テキスト層を足したページ数）、`empty_pages`、`replaced`（他の OCR を除いたページ数）、
 `kept_hidden`、`findings_after`（書き込み後の `check` の判定）。オプションは `--scope`、`--in-place`、
-`-o`、`--ocr-device`、`--json`、`--password`、`-q` で、`StrataPDF-cli.exe ocr --help` に一覧がある。
+`-o`、`--ocr-engine`、`--ocr-device`、`--json`、`--password`、`-q` で、`StrataPDF-cli.exe ocr --help` に一覧がある。
 終了コードは `convert` と同じ。
 
 ## StrataPDF.exe から呼ぶ場合
@@ -176,4 +193,6 @@ cargo build --release -p strata-app -p strata-cli
 `target\release` に `strata-app.exe` と `strata-cli.exe` ができる。`strata-cli.exe` は同じフォルダーの
 `StrataPDF.exe` か `strata-app.exe` を起動するので、ビルド出力のままでも動く。配置では二つをそれぞれ
 `StrataPDF.exe` と `StrataPDF-cli.exe` に改名する。GPU で OCR するには、同じフォルダーに `DirectML.dll` が要る
-（ビルド出力には ort が置く）。
+（ビルド出力には ort が置く）。高精度の OCR（llama.cpp）は、`llama.dll`・`ggml*.dll`・`mtmd.dll` が
+同じフォルダーに、GPU と CPU のモジュール（`ggml-vulkan.dll`、`ggml-cpu-*.dll`）が `ggml-backends\`
+にあるときに動く。ビルドには CMake・LLVM（libclang）・Vulkan SDK が要る（README.md）。

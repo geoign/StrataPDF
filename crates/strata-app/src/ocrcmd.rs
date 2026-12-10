@@ -18,7 +18,7 @@ use serde_json::json;
 use strata_core::ocr::{Device, OcrEvent, OcrScope, OcrStore};
 use strata_core::textlayer::{self, Assessment, PageLayer};
 
-use crate::convert::{Engines, expand};
+use crate::convert::{Engines, OcrKind, expand};
 
 pub const CHECK_USAGE: &str = "\
 StrataPDF-cli check - report what the text layer of documents is like.
@@ -48,12 +48,14 @@ USAGE:
     StrataPDF-cli ocr <INPUT>... (--in-place | -o <DIR>) [OPTIONS]
 
     Pages without a usable text layer are read with NDLOCR-Lite (Japanese and English,
-    vertical text), and the text is written into the PDF as invisible text over the page,
+    vertical text; or Stockmark-OCR, --ocr-engine accurate), and the text is written into
+    the PDF as invisible text over the page,
     so that any PDF reader can search and copy it. Each such page also keeps StrataPDF's
     OCR record (/PieceInfo /StrataPDF), so StrataPDF never reads it again. Where another
     program's OCR text is replaced, that hidden text is taken out first, as long as the
     page then looks exactly as before (checked by drawing it). The page images are not
-    changed. Pages already read by StrataPDF are skipped, so a second run does nothing.
+    changed. Pages already read by StrataPDF are skipped, so a second run does nothing
+    (with --ocr-engine accurate, pages the standard OCR read are read again).
 
 OUTPUT:
         --in-place            Replace each input; its modification time is kept. The new
@@ -68,7 +70,10 @@ OPTIONS:
                               needed: pages without text, with unreadable fonts, or with
                               mostly misread OCR text. scans: every scanned page (other
                               programs' OCR text is replaced). all: every page.
-        --ocr-device <DEV>    gpu (default, DirectML; falls back to CPU) or cpu
+        --ocr-engine <E>      standard (default, NDLOCR-Lite) or accurate (Stockmark-OCR:
+                              fewer misreadings, 5-20 s a page on a GPU, 1-2 minutes on
+                              the CPU; downloads about 1 GB on first use)
+        --ocr-device <DEV>    gpu (default; falls back to CPU) or cpu
         --json                One JSON object per line
         --password <PW>       Password of an encrypted PDF (or env STRATAPDF_PASSWORD).
                               The output is written without encryption.
@@ -89,6 +94,7 @@ struct Args {
     in_place: bool,
     out_dir: Option<PathBuf>,
     device: Device,
+    engine: OcrKind,
 }
 
 /// Run `check` or `ocr` (`argv` starts with the command); returns the exit code.
@@ -145,6 +151,7 @@ fn parse(argv: impl Iterator<Item = OsString>, ocr: bool) -> Result<Option<Args>
         in_place: false,
         out_dir: None,
         device: Device::Gpu,
+        engine: OcrKind::Standard,
     };
     let mut patterns = Vec::new();
     while let Some(arg) = it.next() {
@@ -188,6 +195,7 @@ fn parse(argv: impl Iterator<Item = OsString>, ocr: bool) -> Result<Option<Args>
                     v => return Err(format!("--ocr-device: unknown device '{v}' (gpu, cpu)")),
                 }
             }
+            "--ocr-engine" if ocr => a.engine = OcrKind::parse(&value("standard or accurate")?)?,
             "--" => patterns.extend(it.by_ref().map(PathBuf::from)),
             _ if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option '{s}'")),
             _ => patterns.push(PathBuf::from(arg)),
@@ -296,7 +304,7 @@ fn burn(input: &Path, a: &Args, engines: &mut Engines) -> Result<String, String>
     if !input.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
         return Err("only PDF files can take a text layer".into());
     }
-    let engine = engines.ocr(a.device, a.quiet)?;
+    let engine = engines.ocr(a.device, a.engine, a.quiet)?;
     let store = OcrStore::embedded(input, pw);
     let tty = !a.quiet && std::io::stderr().is_terminal();
     if !a.quiet {
@@ -416,6 +424,8 @@ mod tests {
     fn rejects_unknown_values_and_ocr_options_on_check() {
         assert!(parse_err(&["a.pdf", "--in-place", "--scope", "most"], true).contains("unknown scope"));
         assert!(parse_err(&["a.pdf", "--in-place", "--ocr-device=npu"], true).contains("unknown device"));
+        assert!(parse_err(&["a.pdf", "--in-place", "--ocr-engine=best"], true).contains("unknown engine"));
+        assert!(parse_err(&["a.pdf", "--ocr-engine", "accurate"], false).contains("unknown option"));
         assert!(parse_err(&["a.pdf", "--scope", "all"], false).contains("unknown option"));
         assert!(parse_err(&["--json"], false).contains("no input"));
     }

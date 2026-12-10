@@ -63,8 +63,25 @@ fn mfr_file(name: &str, sha256: &str, size: u64) -> ModelFile {
     ModelFile { name: name.into(), url: format!("https://huggingface.co/breezedeus/pix2text-mfr-1.5/resolve/{MFR_REV}/{name}"), sha256: sha256.into(), size }
 }
 
+/// Stockmark-OCR in GGUF, converted for StrataPDF (geoign/Stockmark-OCR-GGUF on Hugging
+/// Face): the language model in Q8_0 and the vision encoder in F16.
+const STOCKMARK_REV: &str = "56238aab1df1ce0ba37dc47a2005a4825dc61b06";
+
+fn stockmark_file(name: &str, sha256: &str, size: u64) -> ModelFile {
+    ModelFile { name: name.into(), url: format!("https://huggingface.co/geoign/Stockmark-OCR-GGUF/resolve/{STOCKMARK_REV}/{name}"), sha256: sha256.into(), size }
+}
+
 pub fn builtin_sets() -> Vec<ModelSet> {
     vec![ModelSet {
+        id: crate::stockmark::SET_ID.into(),
+        title: "Stockmark-OCR（ストックマーク）高精度 OCR".into(),
+        license: "Apache-2.0".into(),
+        source: "https://huggingface.co/stockmark/Stockmark-OCR".into(),
+        files: vec![
+            stockmark_file(crate::stockmark::MODEL_FILE, "9201334169439b22e76b368e14abd694731d7cd6806e7ab16f601d7cfbc47976", 833592224),
+            stockmark_file(crate::stockmark::MMPROJ_FILE, "5b6fa19fa6900f72824dcff47616d507929abe7c7804af24c42545aa2824b173", 204987040),
+        ],
+    }, ModelSet {
         id: "pix2text-mfr-1.5".into(),
         title: "Pix2Text MFR 1.5（数式を LaTeX に変換）".into(),
         license: "MIT".into(),
