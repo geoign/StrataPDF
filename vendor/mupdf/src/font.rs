@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::{c_int, CStr, CString};
 use std::fmt;
 use std::str::FromStr;
@@ -122,10 +123,15 @@ impl Font {
         self.inner
     }
 
-    pub fn name(&self) -> &str {
+    /// The font's name. A PDF font name is bytes, not always UTF-8 (Japanese Office
+    /// files write Shift_JIS names such as "ＭＳ 明朝"), and MuPDF keeps only its first
+    /// 31 bytes, which can cut a UTF-8 character; such bytes come out as U+FFFD.
+    pub fn name(&self) -> Cow<'_, str> {
         let f_name = unsafe { fz_font_name(context(), self.inner) };
-        let c_name = unsafe { CStr::from_ptr(f_name) };
-        c_name.to_str().unwrap()
+        if f_name.is_null() {
+            return Cow::Borrowed("");
+        }
+        unsafe { CStr::from_ptr(f_name) }.to_string_lossy()
     }
 
     pub fn is_bold(&self) -> bool {

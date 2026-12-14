@@ -79,7 +79,7 @@ impl PageText {
                             let Some(ch) = c.char() else { continue };
                             let font = match c.font() {
                                 Some(f) => {
-                                    let name = f.name().to_string();
+                                    let name = f.name().into_owned();
                                     *font_ids.entry(name.clone()).or_insert_with(|| {
                                         fonts.push(FontInfo {
                                             name,

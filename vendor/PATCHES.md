@@ -6,6 +6,10 @@
 - `src/text_page.rs`: `TextPage::as_raw()` exposes the `fz_stext_page` pointer so that
   structure and grid blocks (segmentation, table hunting) can be walked.
 - `src/font.rs`: `Font::as_raw()` exposes the `fz_font` pointer (glyph names in the corpus tools).
+- `src/font.rs`: `Font::name()` returns `Cow<str>` and replaces bytes that are not UTF-8 with
+  U+FFFD instead of panicking. A PDF font name is bytes (Microsoft Publisher 2010 writes
+  Japanese names such as "ＭＳ 明朝" in Shift_JIS), and MuPDF keeps only the first 31 bytes of
+  a name, which can cut a UTF-8 character.
 - `src/font.rs`: `Font::from_buffer_with_index()` makes a font on a shared `Buffer` without
   copying it, so the system font loader reads each font file once (`from_bytes_with_index`
   copies the whole file for every font dictionary of a document).

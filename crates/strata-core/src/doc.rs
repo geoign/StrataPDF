@@ -156,7 +156,7 @@ impl<T> Pending<T> {
         if self.value.is_none() {
             match self.rx.try_recv() {
                 Ok(v) => self.value = Some(v),
-                Err(TryRecvError::Disconnected) => self.value = Some(Err("document closed".into())),
+                Err(TryRecvError::Disconnected) => self.value = Some(Err("no reply from the document (closed, or the request failed)".into())),
                 Err(TryRecvError::Empty) => {}
             }
         }
@@ -229,7 +229,7 @@ impl DocClient {
     pub fn display_list(&self, page: u32) -> Result<Arc<DisplayList>, String> {
         let (tx, rx) = bounded(1);
         self.tx.send(Cmd::DisplayList(page, tx, false)).map_err(|_| "document closed".to_string())?;
-        rx.recv().map_err(|_| "document closed".to_string())?
+        rx.recv().map_err(|_| "no reply from the document (closed, or the request failed)".to_string())?
     }
 }
 
@@ -827,7 +827,10 @@ fn doc_thread(mut eng: Engine, rx: Receiver<Cmd>, waker: Waker, ocr: Arc<crate::
     }
 
     while let Ok(cmd) = rx.recv() {
-        match cmd {
+        // A panic while serving one request (a file that breaks an assumption somewhere)
+        // drops that request's reply, which its caller sees as an error; the document stays
+        // open, and its unsaved edits can still be saved.
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cmd {
             Cmd::DisplayList(p, r, wake) => {
                 let v = if let Some(dl) = dl_cache.get(&p) {
                     Ok(dl.clone())
@@ -995,6 +998,9 @@ fn doc_thread(mut eng: Engine, rx: Receiver<Cmd>, waker: Waker, ocr: Arc<crate::
                 let v = image_page(&eng, &mut dl_cache, page).map_err(|e| e.to_string()).and_then(|tp| crate::images::save(&tp, index, as_jpeg, &path));
                 send(reply, v, true, &waker);
             }
+        }));
+        if served.is_err() {
+            log::error!("document thread: a request panicked and gets no reply");
         }
     }
 }
@@ -1051,5 +1057,77 @@ mod page_run_tests {
         assert!(drop_struct_parents(&eng, 0));
         assert!(!drop_struct_parents(&eng, 0), "nothing left to drop");
         assert!(!drop_struct_parents(&eng, 5), "no such page");
+    }
+}
+
+#[cfg(test)]
+mod font_name_tests {
+    use super::*;
+
+    /// A one-page PDF that shows "Kikai" in an embedded font named in Shift_JIS
+    /// ("ABCDEE+ＭＳ 明朝"), as Microsoft Publisher 2010 writes Japanese font names.
+    fn shift_jis_font_pdf() -> Vec<u8> {
+        let mut len = 0;
+        // SAFETY: MuPDF returns a pointer to its static font data and its length.
+        let font = unsafe {
+            let data = mupdf_sys::fz_lookup_base14_font(mupdf::context::raw_context(), c"Courier".as_ptr(), &mut len);
+            std::slice::from_raw_parts(data, len as usize)
+        };
+        let name: &[u8] = b"/ABCDEE+\x82l\x82r#20\x96\xbe\x92\xa9";
+        let content: &[u8] = b"BT /F1 24 Tf 20 40 Td (Kikai) Tj ET";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>".to_vec(),
+            [b"<</Type/Font/Subtype/Type1/BaseFont".as_slice(), name, b"/FontDescriptor 6 0 R>>"].concat(),
+            [format!("<</Length {}>>stream\n", content.len()).as_bytes(), content, b"\nendstream"].concat(),
+            [b"<</Type/FontDescriptor/FontName".as_slice(), name, b"/Flags 33/FontBBox[0 -200 600 800]/ItalicAngle 0/Ascent 800/Descent -200/CapHeight 600/StemV 80/FontFile3 7 0 R>>"].concat(),
+            [format!("<</Subtype/Type1C/Length {}>>stream\n", font.len()).as_bytes(), font, b"\nendstream"].concat(),
+        ];
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(o);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for o in offsets {
+            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+        pdf
+    }
+
+    fn wait<T: Clone>(mut p: Pending<T>) -> Result<T, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(v) = p.poll() {
+                return v.clone();
+            }
+            assert!(Instant::now() < deadline, "no reply");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The page text of a font whose name is not UTF-8: the document thread used to panic
+    /// there and leave the document blank.
+    #[test]
+    fn page_text_with_a_shift_jis_font_name() {
+        let dir = std::env::temp_dir().join(format!("strata-sjis-font-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("publisher.pdf");
+        std::fs::write(&path, shift_jis_font_pdf()).unwrap();
+        let doc = Document::open(&path, None, Arc::new(|| {})).unwrap();
+        let t = wait(doc.text(0)).expect("page text");
+        assert_eq!(t.plain_text().trim(), "Kikai");
+        let name = &t.fonts[0].name;
+        assert!(name.starts_with("ABCDEE+") && name.contains('\u{FFFD}'), "{name:?}");
+        // The document still serves later requests.
+        assert!(wait(doc.links(0)).is_ok());
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
