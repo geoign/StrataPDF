@@ -61,7 +61,7 @@ if ($packaged) {
         New-Item -ItemType Directory -Force "$Dest\ggml-backends" | Out-Null
         Copy-Item "$target\ggml-backends\*.dll" "$Dest\ggml-backends" -Force
     }
-    # テキスト表示に同梱するフォント（取得済みなら再取得しない）。
+    # 同梱するフォント（取得済みなら再取得しない）。
     & (Join-Path $PSScriptRoot 'fetch-fonts.ps1') -Dest "$Dest\fonts"
     @"
 StrataPDF（ソースからのビルド）

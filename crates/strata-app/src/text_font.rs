@@ -3,7 +3,8 @@
 //!
 //! Noto Serif JP, Noto Sans JP and LINE Seed JP ship in `fonts\` next to the
 //! executable (`tools\fetch-fonts.ps1`, SIL OFL 1.1) and are served to the page
-//! under their own family names, so they are there whatever is installed.
+//! under their own family names, so they are there whatever is installed. The font
+//! of the program's own UI, Gen Interface JP, is in the same folder.
 
 use std::path::PathBuf;
 

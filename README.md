@@ -103,7 +103,7 @@ llama.cpp は初回のビルドに 10 分ほどかかる。その Vulkan 部分�
 `tools\msbuild\serial-custom-build.targets` を指定して、手順を一つずつ走らせる（下の例）。
 ビルド出力の `llama.dll` などの DLL と `ggml-backends\` は、strata-ocr のビルドスクリプトが置く。
 
-テキスト表示に同梱するフォントは `pwsh tools\fetch-fonts.ps1` で `assets\fonts` に取得する
+テキスト表示とアプリの画面に使う同梱フォントは `pwsh tools\fetch-fonts.ps1` で `assets\fonts` に取得する
 （デバッグビルドはここを読む。`tools\install.ps1` は配置先の `fonts\` に取得する）。
 MuPDF の C ソースは初回だけコンパイルされ、数分かかる。ビルド出力の置き場所などを手元の環境に合わせるには、
 `.cargo/config.toml`（リポジトリには含めない）に書く。例：
@@ -160,4 +160,6 @@ StrataPDF は [GNU Affero General Public License v3.0](LICENSE) 以降（AGPL-3.
   ONNX Runtime の DirectML 実行に使う `DirectML.dll`（Microsoft、再配布可能なランタイム）、
   llama.cpp のライブラリ（`llama.dll`・`mtmd.dll`・`ggml*.dll`・`ggml-backends\`）を同梱する
 - テキスト表示のフォント（`fonts\`）は [google/fonts](https://github.com/google/fonts) から改変せずに取得した
-  Noto Serif JP、Noto Sans JP、LINE Seed JP で、いずれも SIL Open Font License 1.1（`fonts\OFL-*.txt`）
+  Noto Serif JP、Noto Sans JP、LINE Seed JP、アプリの画面（メニューやボタン）のフォントは
+  [Gen Interface JP](https://github.com/yamatoiizuka/gen-interface-jp)（Inter と Noto Sans JP を組み合わせた書体、改変なし）で、
+  いずれも SIL Open Font License 1.1（`fonts\OFL-*.txt`）

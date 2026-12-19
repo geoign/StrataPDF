@@ -82,7 +82,7 @@ jobs:
           cargo about generate -c tools/about/about.toml -m crates/strata-app/Cargo.toml tools/about/about.hbs -o "$out\THIRD-PARTY-NOTICES.html"
           if ($LASTEXITCODE -ne 0) { throw 'cargo about failed' }
           Copy-Item tools\install.ps1, tools\uninstall.ps1 $out
-          # Fonts of the text view (SIL OFL 1.1), with their licence texts.
+          # Fonts of the text view and the UI (SIL OFL 1.1), with their licence texts.
           ./tools/fetch-fonts.ps1 -Dest "$out\fonts"
 
           $readme = @"
