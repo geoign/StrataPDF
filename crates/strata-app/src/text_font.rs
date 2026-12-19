@@ -27,6 +27,12 @@ fn fonts_dir() -> Option<PathBuf> {
     Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts")))
 }
 
+/// Font of the application's own UI, Gen Interface JP (SIL OFL 1.1): Inter with the
+/// kana and kanji of Noto Sans JP fitted to it. `None` when it is not in the folder.
+pub fn ui_font() -> Option<Vec<u8>> {
+    std::fs::read(fonts_dir()?.join("GenInterfaceJP-Regular.ttf")).ok()
+}
+
 /// Data of a bundled font requested by the page as `/fonts/<file>`.
 pub fn bundled_file(path: &str) -> Option<Vec<u8>> {
     let name = path.strip_prefix("/fonts/")?;

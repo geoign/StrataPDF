@@ -43,9 +43,17 @@ fn main() -> eframe::Result {
     eframe::run_native("StrataPDF", options, Box::new(|cc| Ok(Box::new(app::StrataApp::new(cc, files)))))
 }
 
-/// Add a Japanese system font as fallback for egui's built-in fonts.
+/// Fonts of the UI: the bundled Gen Interface JP for Latin and Japanese alike, then
+/// egui's built-in fonts (icons, and Latin when the bundled font is missing), then a
+/// Japanese system font for whatever is still not covered.
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    if let Some(bytes) = text_font::ui_font() {
+        fonts.font_data.insert("ui".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "ui".into());
+        // Monospace keeps its Latin face and takes only the Japanese from here.
+        fonts.families.entry(egui::FontFamily::Monospace).or_default().push("ui".into());
+    }
     let names = ["Yu Gothic UI", "Meiryo UI", "Yu Gothic", "Meiryo", "MS UI Gothic", "MS Gothic"];
     if let Some((path, index)) = strata_core::fonts::find_face(&names)
         && let Ok(bytes) = std::fs::read(&path)
