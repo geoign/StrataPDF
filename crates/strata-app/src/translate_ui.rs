@@ -27,6 +27,10 @@ pub struct TranslateSettings {
     pub provider: String,
     /// Chosen model per service.
     pub models: BTreeMap<String, String>,
+    /// `providers::PRESETS_REV` when `models` was last moved to current presets
+    /// (0 in settings saved before this field existed).
+    #[serde(default)]
+    pub presets_rev: u32,
     /// Base URL of the OpenAI-compatible server.
     pub custom_base: String,
     /// Services the user no longer wants to confirm before sending.
@@ -43,6 +47,7 @@ impl Default for TranslateSettings {
         TranslateSettings {
             provider: "gemini".into(),
             models: BTreeMap::new(),
+            presets_rev: providers::PRESETS_REV,
             custom_base: "http://localhost:8080/v1".into(),
             no_confirm: Vec::new(),
             large_notice_seen: 0,
@@ -53,6 +58,20 @@ impl Default for TranslateSettings {
 }
 
 impl TranslateSettings {
+    /// Move choices of presets that are no longer offered to their successors.
+    /// Once only: an older model typed in by its ID afterwards stays.
+    fn update_presets(&mut self) {
+        if self.presets_rev >= providers::PRESETS_REV {
+            return;
+        }
+        for (provider, model) in &mut self.models {
+            if let Some(new) = providers::successor(provider, model) {
+                *model = new.to_string();
+            }
+        }
+        self.presets_rev = providers::PRESETS_REV;
+    }
+
     pub fn model(&self) -> String {
         let p = providers::provider(&self.provider);
         self.models.get(p.id).cloned().filter(|m| !m.is_empty()).unwrap_or_else(|| p.models.first().map(|m| m.id.to_string()).unwrap_or_default())
@@ -107,7 +126,8 @@ fn yen(usd: f64) -> String {
 }
 
 impl TranslateManager {
-    pub fn new(settings: TranslateSettings) -> TranslateManager {
+    pub fn new(mut settings: TranslateSettings) -> TranslateManager {
+        settings.update_presets();
         TranslateManager {
             settings,
             keys: HashMap::new(),

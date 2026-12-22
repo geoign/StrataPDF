@@ -75,9 +75,9 @@ pub const PROVIDERS: [Provider; 6] = [
         needs_key: true,
         privacy: "本文は学習に使われない。30 日以内に削除される（規約違反の疑いがある場合を除く）。",
         models: &[
-            m("claude-haiku-4-5", "Claude Haiku 4.5", Some((1.0, 5.0))),
-            m("claude-sonnet-5", "Claude Sonnet 5", Some((2.0, 10.0))),
-            m("claude-opus-5-5", "Claude Opus 5.5", Some((4.0, 20.0))),
+            m("claude-haiku-5-5", "Claude Haiku 5.5", Some((0.10, 0.50))),
+            m("claude-sonnet-5-6", "Claude Sonnet 5.6", Some((2.0, 10.0))),
+            m("claude-opus-5-6", "Claude Opus 5.6", Some((4.0, 20.0))),
         ],
     },
     Provider {
@@ -95,7 +95,7 @@ pub const PROVIDERS: [Provider; 6] = [
         models: &[
             m("google/gemini-3.8-flash", "Gemini 3.8 Flash", Some((0.75, 3.75))),
             m("google/gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", Some((0.30, 2.50))),
-            m("anthropic/claude-haiku-4.5", "Claude Haiku 4.5", Some((1.0, 5.0))),
+            m("anthropic/claude-haiku-5.5", "Claude Haiku 5.5", Some((0.10, 0.50))),
             m("openai/gpt-6-luna", "GPT-6 Luna", Some((0.10, 0.50))),
             m("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", Some((0.30, 1.20))),
             m("qwen/qwen3.8-flash", "Qwen3.8 Flash", Some((0.15, 0.47))),
@@ -185,6 +185,20 @@ pub fn price_of(provider: &str, model: &str) -> Option<(f64, f64)> {
     self::provider(provider).models.iter().find(|p| p.id == model).and_then(|p| p.price)
 }
 
+/// Bumped when presets are replaced, so that saved choices are moved once.
+pub const PRESETS_REV: u32 = 1;
+
+/// The preset that took the place of one that is no longer offered.
+pub fn successor(provider: &str, model: &str) -> Option<&'static str> {
+    match (provider, model) {
+        ("anthropic", "claude-haiku-4-5") => Some("claude-haiku-5-5"),
+        ("anthropic", "claude-sonnet-5") => Some("claude-sonnet-5-6"),
+        ("anthropic", "claude-opus-5-5") => Some("claude-opus-5-6"),
+        ("openrouter", "anthropic/claude-haiku-4.5") => Some("anthropic/claude-haiku-5.5"),
+        _ => None,
+    }
+}
+
 pub fn build(provider: &str, key: Option<String>, model: &str, base: &str) -> Arc<dyn Translator> {
     use crate::openai::{Flavor, OpenAiCompat};
     let key_s = key.clone().unwrap_or_default();
@@ -214,6 +228,11 @@ mod tests {
         assert_eq!(redirect("sk-ant-api03-xyz", "plamo"), Some("anthropic"));
         assert_eq!(redirect("AIzaSyXYZ", "custom"), None);
         assert_eq!(provider("plamo").models[0].id, "plamo-3.0-translate-trial");
+        for (p, old) in [("anthropic", "claude-haiku-4-5"), ("anthropic", "claude-sonnet-5"), ("anthropic", "claude-opus-5-5"), ("openrouter", "anthropic/claude-haiku-4.5")] {
+            assert!(price_of(p, old).is_none(), "{old} is still offered");
+            assert!(price_of(p, successor(p, old).unwrap()).is_some(), "the successor of {old} is not offered");
+        }
+        assert_eq!(successor("anthropic", "claude-opus-5-6"), None);
         assert!(is_local("http://localhost:8080/v1"));
         assert!(is_local("http://127.0.0.1:1234/v1"));
         assert!(!is_local("https://api.example.com/v1"));
