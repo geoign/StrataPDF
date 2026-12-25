@@ -45,8 +45,9 @@ OUTPUT (per input <stem>, in --out-dir or next to the input):
     <stem>.md         Markdown. Images go to <stem>_files\\ and are linked relatively.
     <stem>.html       Single-file HTML with images embedded as data URIs
                       (or linked from <stem>_files\\ with --html-images files).
-    Existing files are overwritten. The paths written are printed on stdout, one per
-    line; progress and warnings go to stderr.
+    Existing outputs are overwritten, but never an input or an earlier output of this
+    run. Use -o to convert a .md file to Markdown. Paths go to stdout, one per line;
+    progress and warnings go to stderr.
 
 OPTIONS:
     -t, --to <FORMATS>        md, html, or both: md,html (also \"both\" or \"all\").
@@ -139,10 +140,10 @@ pub fn run(argv: Vec<OsString>) -> i32 {
     };
     strata_core::fonts::install();
     let mut engines = Engines::default();
-    let mut written = HashSet::new();
+    let mut outputs = Outputs::new(&args.inputs);
     let mut failed = 0;
     for input in &args.inputs {
-        if let Err(e) = convert(input, &args, &mut engines, &mut written) {
+        if let Err(e) = convert(input, &args, &mut engines, &mut outputs) {
             eprintln!("error: {}: {e}", input.display());
             failed += 1;
         }
@@ -224,7 +225,7 @@ fn parse(argv: Vec<OsString>) -> Result<Option<Args>, String> {
             }
             "--md" | "--markdown" => a.formats.push(Format::Md),
             "--html" => a.formats.push(Format::Html),
-            "-o" | "--out-dir" | "--output-dir" => a.out_dir = Some(PathBuf::from(value("a folder")?)),
+            "-o" | "--out-dir" | "--output-dir" => a.out_dir = Some(output_dir(value("a folder")?)?),
             "--stdout" => a.stdout = true,
             "--html-images" => {
                 a.html_embed = match value("embed or files")?.as_str() {
@@ -362,6 +363,11 @@ pub(crate) struct Engines {
 }
 
 impl Engines {
+    #[cfg(test)]
+    pub(crate) fn with_ocr(engine: impl OcrEngine + 'static) -> Self {
+        Self { ocr: Some(Arc::new(engine)), formula: None }
+    }
+
     pub(crate) fn ocr(&mut self, device: Device, kind: OcrKind, quiet: bool) -> Result<Arc<dyn OcrEngine>, String> {
         if let Some(e) = &self.ocr {
             return Ok(e.clone());
@@ -418,7 +424,19 @@ fn install_set(id: &str, quiet: bool) -> Result<models::ModelSet, String> {
 
 // ------------------------------------------------------------------ conversion
 
-fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<PathBuf>) -> Result<(), String> {
+fn convert(input: &Path, a: &Args, engines: &mut Engines, outputs: &mut Outputs) -> Result<(), String> {
+    // Reject collisions before opening a document or loading OCR models. Check
+    // every requested format before writing any of them.
+    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
+    let dir = a.out_dir.as_deref().or_else(|| input.parent().filter(|p| !p.as_os_str().is_empty())).unwrap_or(Path::new("."));
+    let mut targets = Vec::new();
+    if !a.stdout {
+        for f in &a.formats {
+            let path = dir.join(format!("{stem}.{}", if *f == Format::Md { "md" } else { "html" }));
+            outputs.check(&path)?;
+            targets.push((*f, path));
+        }
+    }
     let tty = !a.quiet && std::io::stderr().is_terminal();
     let doc = Document::open(input, a.password.clone(), Arc::new(|| {})).map_err(|e| match e {
         strata_core::OpenError::PasswordRequired => "password required (--password or env STRATAPDF_PASSWORD)".to_string(),
@@ -431,10 +449,13 @@ fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<
 
     if let Some(scope) = a.ocr {
         let engine = engines.ocr(a.device, a.engine, a.quiet)?;
+        let mut completed = false;
+        let mut errors = Vec::new();
         for ev in doc.run_ocr(scope, engine, Arc::new(AtomicBool::new(false))) {
             match ev {
                 OcrEvent::Progress { done, total } if tty => eprint!("\r  OCR {done}/{total} pages"),
                 OcrEvent::Done { pages } => {
+                    completed = true;
                     if tty {
                         eprint!("\r");
                     }
@@ -443,9 +464,15 @@ fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<
                     }
                     break;
                 }
-                OcrEvent::Error(e) => eprintln!("\n  OCR error: {e}"),
+                OcrEvent::Error(e) => errors.push(e),
                 _ => {}
             }
+        }
+        if !errors.is_empty() {
+            return Err(format!("OCR failed: {}", errors.join("; ")));
+        }
+        if !completed {
+            return Err("OCR stopped without a result".into());
         }
     }
 
@@ -486,11 +513,6 @@ fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<
         );
     }
 
-    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
-    let dir = match &a.out_dir {
-        Some(d) => d.clone(),
-        None => input.parent().map(Path::to_path_buf).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from(".")),
-    };
     let files_name = format!("{stem}_files");
     let rel = |im: &ReflowImage| output::image_link(&files_name, &im.id);
 
@@ -507,15 +529,7 @@ fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<
         return Ok(());
     }
 
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut targets = Vec::new();
-    for f in &a.formats {
-        let path = dir.join(format!("{stem}.{}", if *f == Format::Md { "md" } else { "html" }));
-        if !written.insert(normalize(&path)) {
-            return Err(format!("{} was already written by an earlier input with the same name", path.display()));
-        }
-        targets.push((*f, path));
-    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // The images each written file shows: those linked into the files folder are written
     // (the formats differ: a formula is LaTeX in Markdown, its image in HTML where the
     // LaTeX cannot become MathML).
@@ -545,13 +559,19 @@ fn convert(input: &Path, a: &Args, engines: &mut Engines, written: &mut HashSet<
     if !linked.is_empty() {
         let images = dir.join(&files_name);
         std::fs::create_dir_all(&images).map_err(|e| format!("{}: {e}", images.display()))?;
-        for im in d.images.iter().filter(|im| linked.contains(&im.id)) {
-            std::fs::write(images.join(&im.id), &im.png).map_err(|e| format!("{}: {e}", images.display()))?;
+        let files: Vec<_> = d.images.iter().filter(|im| linked.contains(&im.id)).map(|im| (images.join(&im.id), &im.png)).collect();
+        for (path, _) in &files {
+            outputs.check(path)?;
+        }
+        for (path, png) in files {
+            write_output(&path, png)?;
+            outputs.record(&path);
         }
     }
     let mut stdout = std::io::stdout().lock();
     for (path, text) in texts {
-        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_output(&path, text.as_bytes())?;
+        outputs.record(&path);
         let _ = writeln!(stdout, "{}", path.display());
     }
     if !a.quiet {
@@ -564,8 +584,81 @@ fn html(d: &ReflowDoc, a: &Args, src: &dyn Fn(&ReflowImage) -> String) -> String
     output::to_html(d, &HtmlOptions { theme: a.theme, page_markers: a.page_markers, image_src: src, extra_css: "", bilingual: None })
 }
 
-/// Key for "same output file": the absolute path, case-folded (Windows file names).
+pub(crate) fn output_dir(s: String) -> Result<PathBuf, String> {
+    if s.is_empty() {
+        return Err("--out-dir needs a folder".into());
+    }
+    Ok(PathBuf::from(s))
+}
+
+/// Write beside the destination and replace it only on success. Truncating an
+/// existing file in place would also truncate any hard links to it.
+fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new("."))).map_err(err)?;
+    tmp.write_all(bytes).map_err(err)?;
+    tmp.persist(path).map_err(|e| err(e.error))?;
+    Ok(())
+}
+
+/// Protect all inputs, including those we haven't opened yet. Only successful
+/// writes claim a name, so a failed conversion does not block a later one.
+pub(crate) struct Outputs {
+    inputs: HashSet<PathBuf>,
+    written: HashSet<PathBuf>,
+}
+
+impl Outputs {
+    pub(crate) fn new(inputs: &[PathBuf]) -> Self {
+        Self { inputs: inputs.iter().map(|p| normalize(p)).collect(), written: HashSet::new() }
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<(), String> {
+        let key = normalize(path);
+        if self.inputs.contains(&key) {
+            return Err(format!("{} would overwrite an input; choose a different --out-dir", path.display()));
+        }
+        if self.written.contains(&key) {
+            return Err(format!("{} was already written by an earlier input with the same name", path.display()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record(&mut self, path: &Path) {
+        self.written.insert(normalize(path));
+    }
+}
+
+/// Resolve aliases such as directory junctions, and fold case for Windows.
 fn normalize(p: &Path) -> PathBuf {
-    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let abs = p.canonicalize().or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf());
     PathBuf::from(abs.to_string_lossy().to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_never_overwrites_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("原稿.md");
+        let txt = dir.path().join("原稿.txt");
+        let original = "# 原稿\n\n**元の書式**\n";
+        std::fs::write(&md, original).unwrap();
+        std::fs::write(&txt, "A different document.").unwrap();
+        // Both the default .md target of a Markdown file and a later input are protected.
+        let args = vec![txt.into_os_string(), md.clone().into_os_string(), "--to=both".into(), "--no-layout".into(), "-q".into()];
+        assert_eq!(run(args), 1);
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), original);
+        assert!(!md.with_extension("html").exists());
+
+        // An ordinary existing output in another folder can still be replaced.
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let dest = out.join(md.file_name().unwrap());
+        std::fs::write(&dest, "old").unwrap();
+        assert_eq!(run(vec![md.into_os_string(), "-o".into(), out.into_os_string(), "--no-layout".into(), "-q".into()]), 0);
+        assert!(std::fs::read_to_string(dest).unwrap().contains("元の書式"));
+    }
 }

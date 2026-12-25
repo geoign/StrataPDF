@@ -4822,6 +4822,7 @@ dependencies = [
  "strata-core",
  "strata-ocr",
  "strata-translate",
+ "tempfile",
  "ureq",
  "windows",
  "winit",

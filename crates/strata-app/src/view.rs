@@ -91,6 +91,40 @@ struct OcrJob {
     cancel: Arc<AtomicBool>,
     done: usize,
     total: usize,
+    error: Option<String>,
+}
+
+impl OcrJob {
+    /// Page errors do not end the job. Keep the first one across frames, even
+    /// when the worker sends Done immediately after it.
+    fn poll(&mut self, mut on_page: impl FnMut(u32)) -> Option<String> {
+        use crossbeam_channel::TryRecvError;
+        use strata_core::ocr::OcrEvent;
+
+        loop {
+            match self.rx.try_recv() {
+                Ok(OcrEvent::Progress { done, total }) => {
+                    self.done = done;
+                    self.total = total;
+                }
+                Ok(OcrEvent::Page(p)) => on_page(p),
+                Ok(OcrEvent::Error(e)) => {
+                    self.error.get_or_insert(e);
+                }
+                Ok(OcrEvent::Done { pages }) => {
+                    return Some(match &self.error {
+                        Some(e) => format!("OCR 成功 {pages} ページ、エラーあり（{e}）"),
+                        None if pages == 0 => "OCR が必要なページはありませんでした".into(),
+                        None => format!("OCR 完了：{pages} ページ"),
+                    });
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    return Some(format!("OCR エラー: {}", self.error.as_deref().unwrap_or("処理が途中で終了しました")));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -958,7 +992,7 @@ impl DocView {
             self.ocr_request = None;
             let cancel = Arc::new(AtomicBool::new(false));
             let rx = self.doc.run_ocr(scope, engine, cancel.clone());
-            self.ocr_job = Some(OcrJob { rx, cancel, done: 0, total: 0 });
+            self.ocr_job = Some(OcrJob { rx, cancel, done: 0, total: 0, error: None });
             self.status = "OCR を準備しています…".into();
         }
         if self.ocr_request.is_some() {
@@ -966,38 +1000,23 @@ impl DocView {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         let Some(job) = &mut self.ocr_job else { return };
-        let mut finished = None;
-        let mut pages = Vec::new();
-        while let Ok(ev) = job.rx.try_recv() {
-            use strata_core::ocr::OcrEvent;
-            match ev {
-                OcrEvent::Progress { done, total } => {
-                    job.done = done;
-                    job.total = total;
-                }
-                OcrEvent::Page(p) => pages.push(p),
-                OcrEvent::Done { pages } => finished = Some(Ok(pages)),
-                OcrEvent::Error(e) => finished = Some(Err(e)),
-            }
-        }
-        for p in pages {
+        let finished = job.poll(|p| {
             // Re-request text so selection and search see the OCR result.
             self.texts.remove(&p);
-        }
+        });
         if job.total > 0 {
             self.status = format!("OCR 中 {}/{} ページ", job.done, job.total);
         }
         match finished {
-            Some(Ok(n)) => {
+            Some(status) => {
                 self.ocr_job = None;
-                self.status = if n == 0 { "OCR が必要なページはありませんでした".into() } else { format!("OCR 完了：{n} ページ") };
+                self.status = status;
                 // Rebuild the reflowed text with the new OCR results.
                 if self.reflow.is_some() {
                     let f = if svc.latex { svc.ocr.formula.ready() } else { None };
                     self.rebuild_reflow(f);
                 }
             }
-            Some(Err(e)) => self.status = format!("OCR エラー: {e}"),
             None => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
         }
     }
@@ -2033,4 +2052,33 @@ fn draw_base(painter: &egui::Painter, tiles: &mut TileCache, doc: DocId, page: u
 fn dedup_keep_order(v: &mut Vec<TileKey>) {
     let mut seen = std::collections::HashSet::with_capacity(v.len());
     v.retain(|k| seen.insert(*k));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_core::ocr::OcrEvent;
+
+    #[test]
+    fn ocr_keeps_page_errors_until_done() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut job = OcrJob { rx, cancel: Arc::new(AtomicBool::new(false)), done: 0, total: 0, error: None };
+        tx.send(OcrEvent::Error("page 1 failed".into())).unwrap();
+        assert!(job.poll(|_| panic!()).is_none());
+        tx.send(OcrEvent::Page(1)).unwrap();
+        tx.send(OcrEvent::Done { pages: 1 }).unwrap();
+        let mut pages = Vec::new();
+        let status = job.poll(|p| pages.push(p)).unwrap();
+        assert_eq!(pages, [1]);
+        assert!(status.contains("page 1 failed"), "{status}");
+    }
+
+    #[test]
+    fn worker_disconnect_ends_ocr_without_a_done_event() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut job = OcrJob { rx, cancel: Arc::new(AtomicBool::new(false)), done: 0, total: 0, error: None };
+        tx.send(OcrEvent::Error("open failed".into())).unwrap();
+        drop(tx);
+        assert!(job.poll(|_| panic!()).unwrap().contains("open failed"));
+    }
 }

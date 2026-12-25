@@ -517,6 +517,10 @@ pub(crate) fn ocr_page(eng: &Engine, page: u32, ocr: &dyn OcrEngine, dpi: f32) -
     })
 }
 
+fn has_embedded_ocr(eng: &Engine, page: u32) -> bool {
+    matches!(eng, Engine::Pdf(pdf) if pdf.find_page(page as i32).is_ok_and(|p| crate::textlayer::has_record(&p)))
+}
+
 /// Whether OCR of `scope` covers a page, and if so whether its text is to replace the
 /// page's own text layer.
 fn ocr_wanted(eng: &Engine, page: u32, scope: OcrScope) -> Option<bool> {
@@ -570,8 +574,19 @@ pub fn ocr_document(
     let (eng, _) = open_engine(path, password).map_err(|e| e.to_string())?;
     let n = eng.page_count().map_err(|e| e.to_string())?.max(0) as u32;
     let pages: Vec<(u32, bool)> = (0..n)
-        .filter(|&p| store.get(p).is_none_or(|r| strata_ocr::rereads(engine.name(), &r.engine)))
-        .filter_map(|p| ocr_wanted(&eng, p, scope).map(|forced| (p, forced)))
+        .filter_map(|p| {
+            if let Some(old) = store.get(p) {
+                if !strata_ocr::rereads(engine.name(), &old.engine) {
+                    return None;
+                }
+                // Our own text layer can make the page look born digital. A new
+                // reading must replace that layer, even in the default scope.
+                if has_embedded_ocr(&eng, p) {
+                    return Some((p, true));
+                }
+            }
+            ocr_wanted(&eng, p, scope).map(|forced| (p, forced))
+        })
         .collect();
     let total = pages.len();
     on(OcrEvent::Progress { done: 0, total });
@@ -591,7 +606,7 @@ pub fn ocr_document(
         }
         on(OcrEvent::Progress { done: i + 1, total });
     }
-    on(OcrEvent::Done { pages: total });
+    on(OcrEvent::Done { pages: read.len() });
     Ok(read)
 }
 
@@ -868,6 +883,9 @@ fn add_text_layer(pdf: &mut mupdf::pdf::PdfDocument, page: u32, o: &PageOcr, fon
 /// or when the OCR replaces it (`forced`) on a scan. A born-digital page OCR'd on
 /// request keeps its own text alone (search would find everything twice).
 fn takes_layer(eng: &Engine, p: u32, forced: bool) -> bool {
+    if forced && has_embedded_ocr(eng, p) {
+        return true;
+    }
     let Ok(pg) = eng.load_page(p as i32) else { return false };
     let Ok(b) = pg.bounds() else { return false };
     let Ok(tp) = pg.to_text_page(reflow_flags()) else { return true };
