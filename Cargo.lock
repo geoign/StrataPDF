@@ -2947,7 +2947,7 @@ checksum = "762db7ec55fe4d5f8928b08f8ed5bb2885077f87e8ef37aaaae1c7a1edcd2369"
 [[package]]
 name = "mupdf-sys"
 version = "0.8.0"
-source = "git+https://github.com/geoign/mupdf-rs?rev=682584e80e5af32bd9f4e33bedade7e947343960#682584e80e5af32bd9f4e33bedade7e947343960"
+source = "git+https://github.com/geoign/mupdf-rs?rev=8ac581469ac417dc2d3a54baf5c7097190186c9a#8ac581469ac417dc2d3a54baf5c7097190186c9a"
 dependencies = [
  "bindgen",
  "cc",

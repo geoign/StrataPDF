@@ -60,6 +60,14 @@
 - 更新確認の通信に使う rustls・rustls-webpki・webpki-roots（emSign の中間証明書の不信任を含む）と url を修正版に上げた
 - 修正の前後で 255 ページの描画が一致することを確かめた
 
+## 脆弱性の修正（2026-12-25、未リリース）
+
+- MuPDF が内蔵する brotli に CVE-2026-111497 の修正（brotli 1.2.1 と同じ変更）を移した。細工した PDF の
+  `BrotliDecode` のデータを展開するときに、範囲外へ書き込むおそれがあった。C のライブラリなので
+  `cargo audit` と Dependabot には出ない。回帰テストは `crates/strata-core/tests/brotli.rs`
+- リリースの前に、fork（github.com/geoign/mupdf-rs の `strata/v0.8.0-security`）を先に push する。
+  `Cargo.toml` が指す 8ac5814 が GitHub に無いと、CI もほかの PC もビルドできない
+
 ## 簡単な編集（2026-11-26）
 
 - 「注釈・編集」バーの「文字」：クリックした所にその場で文字を打つ（Ctrl+Enter かほかの所のクリックで確定、Esc で取り消し）。

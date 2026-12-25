@@ -33,7 +33,13 @@ No mupdf-sys release carries MuPDF 1.28, which has the fixes below.
   stride could overflow an int and leave a heap buffer too small for the row), with the
   checked arithmetic of later MuPDF written out. `source/pdf/pdf-xref.c` gets upstream
   3984925b (Bug 709768, CVE-2026-112036: a double free in `free_char_list`).
+- 8ac5814: `thirdparty/brotli` (upstream commit 12203bb, between 1.1.0 and 1.2.0) gets upstream
+  b418fa8, the fix of CVE-2026-111497 released in brotli 1.2.1 and MuPDF 1.28.6: a crafted
+  stream could make the decoder write out of bounds. A PDF reaches it through the
+  `BrotliDecode` filter. `crates/strata-core/tests/brotli.rs` fails without it.
 - CVE-2026-92413 (`pdf_open_filter`) does not apply: 1.27.2 cannot open external streams.
+- CVE-2026-25556 is already fixed in the packaged 1.27.2. CVE-2026-7233 (CFF font subsetting)
+  is not, but StrataPDF never calls `pdf_subset_fonts`.
 - Checked: 255 pages (30 random papers with 13 one-bit images, and a generated PDF with 1-, 2-,
   4- and 16-bit, indexed, colour-key and image-mask images) render pixel for pixel as before.
 - Drop the patch when a mupdf-sys release brings MuPDF 1.28 or later; that update also needs
