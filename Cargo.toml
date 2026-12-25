@@ -31,4 +31,4 @@ mupdf = { path = "vendor/mupdf" }
 # MuPDF 1.27.2 with security fixes backported (CVE-2026-3308, CVE-2026-112036,
 # CVE-2026-111497);
 # see vendor/PATCHES.md. Drop this once a mupdf-sys release carries MuPDF 1.28 or later.
-mupdf-sys = { git = "https://github.com/geoign/mupdf-rs", rev = "8ac581469ac417dc2d3a54baf5c7097190186c9a" }
+mupdf-sys = { git = "https://github.com/geoign/mupdf-rs", rev = "d6fae7ec83c60fb9bfdac3bbd053ffbad4afafc1" }

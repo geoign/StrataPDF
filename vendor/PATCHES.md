@@ -37,6 +37,10 @@ No mupdf-sys release carries MuPDF 1.28, which has the fixes below.
   b418fa8, the fix of CVE-2026-111497 released in brotli 1.2.1 and MuPDF 1.28.6: a crafted
   stream could make the decoder write out of bounds. A PDF reaches it through the
   `BrotliDecode` filter. `crates/strata-core/tests/brotli.rs` fails without it.
+- d6fae7e (ours, not upstream): `source/fitz/filter-brotli.c` ends a truncated brotli stream with
+  a warning and what was decoded, as the flate filter does. Upstream (1.28.7, and master on
+  2026-12-22) loops for ever there, so a cut-off PDF froze the program. When MuPDF is updated,
+  check whether upstream has fixed it before the patch is dropped.
 - CVE-2026-92413 (`pdf_open_filter`) does not apply: 1.27.2 cannot open external streams.
 - CVE-2026-25556 is already fixed in the packaged 1.27.2. CVE-2026-7233 (CFF font subsetting)
   is not, but StrataPDF never calls `pdf_subset_fonts`.

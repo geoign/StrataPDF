@@ -65,8 +65,10 @@
 - MuPDF が内蔵する brotli に CVE-2026-111497 の修正（brotli 1.2.1 と同じ変更）を移した。細工した PDF の
   `BrotliDecode` のデータを展開するときに、範囲外へ書き込むおそれがあった。C のライブラリなので
   `cargo audit` と Dependabot には出ない。回帰テストは `crates/strata-core/tests/brotli.rs`
+- 途中で切れた brotli のデータがある PDF で処理が戻らない不具合を直した。そこまでに展開できた内容を使う。
+  MuPDF 本家にも残っている不具合で、fork だけの修正
 - リリースの前に、fork（github.com/geoign/mupdf-rs の `strata/v0.8.0-security`）を先に push する。
-  `Cargo.toml` が指す 8ac5814 が GitHub に無いと、CI もほかの PC もビルドできない
+  `Cargo.toml` が指す d6fae7e が GitHub に無いと、CI もほかの PC もビルドできない
 
 ## 簡単な編集（2026-11-26）
 
