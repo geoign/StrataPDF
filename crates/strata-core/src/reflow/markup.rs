@@ -7,11 +7,11 @@
 //! paragraphs with images become HTML blocks.
 
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
 
-use super::output::{esc_html, latex_to_mathml, latex_to_mathml_inline};
+use super::output::{browser_url, latex_to_mathml, latex_to_mathml_inline, link_allowed, url_scheme};
 use super::{Node, ReflowDoc, ReflowImage, Span, Style};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,9 +160,7 @@ impl Builder {
                     i += 1;
                 }
                 Event::Html(h) | Event::InlineHtml(h) => {
-                    // Markdown files are untrusted: keep raw markup visible without
-                    // allowing it to become active content in the generated page.
-                    self.push(Node::Html { html: esc_html(h), md: h.to_string() }, range.start);
+                    self.push(Node::Html { html: safe_html(h), md: h.to_string() }, range.start);
                     i += 1;
                 }
                 _ => i += 1,
@@ -171,11 +169,28 @@ impl Builder {
     }
 
     /// HTML of a block. Local images become document images (`strata-img:N`,
-    /// resolved when the page is written); formulas become MathML.
+    /// resolved when the page is written); formulas become MathML; raw HTML and links
+    /// keep only what is harmless (`safe_html`, `link_allowed`).
     fn html(&mut self, events: &[(Event, Range<usize>)], dir: &Path) -> String {
         let mut out = Vec::with_capacity(events.len());
+        // The lines of a block of raw HTML, which are events of their own.
+        let mut raw = String::new();
+        let mut link_dropped = false;
         for (e, _) in events {
+            if let Event::Html(t) = e {
+                raw.push_str(t);
+                continue;
+            }
+            if !raw.is_empty() {
+                out.push(Event::Html(safe_html(&std::mem::take(&mut raw)).into()));
+            }
             out.push(match e {
+                // (Links do not nest in Markdown.)
+                Event::Start(Tag::Link { dest_url, .. }) if !link_allowed(dest_url) => {
+                    link_dropped = true;
+                    continue;
+                }
+                Event::End(TagEnd::Link) if std::mem::take(&mut link_dropped) => continue,
                 Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
                     let dest = match self.image(dir, dest_url) {
                         ImageLoad::Loaded(n) => CowStr::from(format!("strata-img:{n}")),
@@ -184,7 +199,7 @@ impl Builder {
                     };
                     Event::Start(Tag::Image { link_type: *link_type, dest_url: dest, title: title.clone(), id: id.clone() })
                 }
-                Event::Html(t) | Event::InlineHtml(t) => Event::Text(t.clone()),
+                Event::InlineHtml(t) => Event::InlineHtml(safe_html(t).into()),
                 Event::InlineMath(t) => Event::InlineHtml(math_html(t, false).into()),
                 Event::DisplayMath(t) => Event::InlineHtml(math_html(t, true).into()),
                 e => e.clone(),
@@ -226,40 +241,69 @@ impl Builder {
     }
 }
 
-/// Resolve an untrusted Markdown image destination without allowing it to
-/// escape the document directory or name a Windows network/device path.
+/// Resolve an untrusted Markdown image destination without allowing it to leave the
+/// document's folder (the repository, for a document in one: reports often keep their
+/// figures in "../figures") or to name a Windows network or device path.
 fn local_image_path(dir: &Path, url: &str) -> LocalImagePath {
-    if url.contains("://") || url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) || url.starts_with('#') {
-        return LocalImagePath::Passthrough;
+    let url = browser_url(url);
+    match url_scheme(&url).as_deref() {
+        Some("http" | "https" | "data") => return LocalImagePath::Passthrough,
+        // "file:" among them: exported HTML would fetch "file://server/share".
+        Some(_) => return LocalImagePath::Rejected,
+        None if url.starts_with('#') => return LocalImagePath::Passthrough,
+        None => {}
     }
-    let encoded = url.split(['#', '?']).next().unwrap_or(url);
-    let Some(rel) = percent_decode_path(encoded) else {
+    let Some(rel) = percent_decode_path(url.split(['#', '?']).next().unwrap_or(&url)) else {
         return LocalImagePath::Rejected;
     };
-    if unsafe_local_path(&rel) {
+    // (":" names a drive or a stream of a file.)
+    if rel.is_empty() || rel.starts_with(['/', '\\']) || rel.contains(['\0', ':']) {
         return LocalImagePath::Rejected;
     }
-    let Ok(base) = std::fs::canonicalize(dir) else {
+    let Some(base) = full_path(dir) else {
         return LocalImagePath::Passthrough;
     };
-    let Ok(path) = std::fs::canonicalize(base.join(rel)) else {
-        return LocalImagePath::Passthrough;
-    };
-    if path == base || !path.starts_with(&base) {
+    let root = base.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&base);
+    let mut path = base.clone();
+    for part in rel.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            part => path.push(part),
+        }
+    }
+    if path == root || !path.starts_with(root) {
+        return LocalImagePath::Rejected;
+    }
+    // A link or junction on the way may lead anywhere. It is not followed even to look:
+    // opening one that points to a server would already sign in there.
+    if path.ancestors().take_while(|p| *p != root).any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())) {
         return LocalImagePath::Rejected;
     }
     LocalImagePath::Safe(path)
 }
 
-fn unsafe_local_path(path: &str) -> bool {
-    path.is_empty()
-        || path.starts_with(['/', '\\'])
-        || path.contains('\0')
-        || path.split(['/', '\\']).any(|part| {
-            let bytes = part.as_bytes();
-            part == ".." || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        })
-        || Path::new(path).components().any(|part| matches!(part, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
+/// The full path of the document's folder, as a verbatim path on Windows: names like "NUL"
+/// below it are then files, not devices.
+fn full_path(dir: &Path) -> Option<PathBuf> {
+    // (The folder of "x.md" is "".)
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    if let Ok(p) = std::fs::canonicalize(dir) {
+        return Some(p);
+    }
+    // Some volumes (RAM disks, rclone mounts) cannot tell the final path of a folder.
+    let p = std::path::absolute(dir).ok().filter(|p| p.is_dir())?;
+    if !cfg!(windows) {
+        return Some(p);
+    }
+    let s = p.to_str()?;
+    Some(match s.strip_prefix(r"\\") {
+        Some(rest) if rest.starts_with(['?', '.']) => p,
+        Some(rest) => PathBuf::from(format!(r"\\?\UNC\{rest}")),
+        None => PathBuf::from(format!(r"\\?\{s}")),
+    })
 }
 
 fn percent_decode_path(path: &str) -> Option<String> {
@@ -267,12 +311,13 @@ fn percent_decode_path(path: &str) -> Option<String> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                decoded.push((high << 4) | low);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            decoded.push((high << 4) | low);
+            i += 3;
+            continue;
         }
         decoded.push(bytes[i]);
         i += 1;
@@ -287,6 +332,72 @@ fn hex(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// A tag of raw HTML in a Markdown file that may be shown, or a comment.
+enum RawTag {
+    Comment,
+    /// Elements that only format text; `keep`: written to the HTML (without attributes).
+    Known { name: String, open: bool, keep: bool },
+}
+
+/// The tag or comment that `s` begins with, and its length. `None` for anything else, and
+/// for elements that run, load or style something.
+fn raw_tag(s: &str) -> Option<(RawTag, usize)> {
+    if let Some(rest) = s.strip_prefix("<!--") {
+        return rest.find("-->").map(|n| (RawTag::Comment, "<!--".len() + n + "-->".len()));
+    }
+    let rest = s.strip_prefix('<')?;
+    let (open, rest) = rest.strip_prefix('/').map_or((true, rest), |r| (false, r));
+    let n = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    if !rest[n..].starts_with(|c: char| c == '>' || c == '/' || c.is_ascii_whitespace()) {
+        return None;
+    }
+    let name = rest[..n].to_ascii_lowercase();
+    let keep = match name.as_str() {
+        "b" | "blockquote" | "br" | "code" | "dd" | "del" | "details" | "dl" | "dt" | "em" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "i" | "ins" | "kbd" | "li" | "mark" | "ol" | "p" | "pre"
+        | "s" | "small" | "strong" | "sub" | "summary" | "sup" | "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" | "u" | "ul" => true,
+        "a" | "center" | "div" | "font" | "span" => false,
+        _ => return None,
+    };
+    // The end of the tag: a ">" outside the quotes of its attributes.
+    let mut quote = None;
+    for (i, c) in rest.char_indices().skip(n) {
+        match (quote, c) {
+            (None, '>') => return Some((RawTag::Known { name, open, keep }, s.len() - rest.len() + i + 1)),
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Raw HTML of a Markdown file for the page. The file is untrusted and a script in the page
+/// could talk to the program, so the only tags written are those of [`raw_tag`], without
+/// their attributes; comments stay hidden and everything else is shown as text.
+fn safe_html(raw: &str) -> String {
+    let mut o = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        let mut len = c.len_utf8();
+        match c {
+            '<' => match raw_tag(rest) {
+                Some((tag, n)) => {
+                    len = n;
+                    if let RawTag::Known { name, open, keep: true } = tag {
+                        o.push_str(&format!("<{}{name}>", if open { "" } else { "/" }));
+                    }
+                }
+                None => o.push_str("&lt;"),
+            },
+            '>' => o.push_str("&gt;"),
+            // ("&" as it is: character references are text whatever they stand for.)
+            c => o.push(c),
+        }
+        rest = &rest[len..];
+    }
+    o
 }
 
 fn math_html(latex: &str, display: bool) -> String {
@@ -331,7 +442,27 @@ fn inline(events: &[(Event, Range<usize>)]) -> Vec<Span> {
         let (text, mono, math, is_sup) = match e {
             Event::Text(t) => (t.to_string(), false, false, false),
             Event::Code(t) => (t.to_string(), true, false, false),
-            Event::Html(t) | Event::InlineHtml(t) => (t.to_string(), false, false, false),
+            Event::Html(t) | Event::InlineHtml(t) => {
+                match raw_tag(t) {
+                    Some((RawTag::Known { name, open, .. }, _)) => {
+                        let count = match name.as_str() {
+                            "b" | "strong" => &mut bold,
+                            "i" | "em" => &mut italic,
+                            "sup" => &mut sup,
+                            "sub" => &mut sub,
+                            name => {
+                                pending_break |= name == "br";
+                                continue;
+                            }
+                        };
+                        *count = if open { *count + 1 } else { (*count - 1).max(0) };
+                        continue;
+                    }
+                    Some((RawTag::Comment, _)) => continue,
+                    // Shown as it is written.
+                    None => (t.to_string(), false, false, false),
+                }
+            }
             Event::InlineMath(t) | Event::DisplayMath(t) => (t.to_string(), false, true, false),
             Event::FootnoteReference(l) => (format!("[{l}]"), false, false, true),
             Event::SoftBreak | Event::HardBreak => {
@@ -459,6 +590,29 @@ mod tests {
     }
 
     #[test]
+    fn harmless_raw_html_still_formats() {
+        // As StrataPDF writes Markdown itself: page comments, scripts, notes, table text.
+        assert_eq!(safe_html("<!-- page 1 -->\n"), "\n");
+        assert_eq!(safe_html("<!-- a\nb --><details open><summary>T &amp; U</summary>"), "<details><summary>T &amp; U</summary>");
+        assert_eq!(safe_html("<P ALIGN='a>b' onclick=\"x\">c</P><br/>"), "<p>c</p><br>");
+        assert_eq!(safe_html("<div><a href=\"javascript:x\">t</a></div>"), "t");
+        for raw in ["<script>", "</script >", "<style>", "<svg/onload=x>", "<math>", "<textarea>", "<p", "<p title=\"", "<!-- open", "<pré>", "<b\u{0}>", "<?x?>", "<!doctype>"] {
+            assert!(!safe_html(raw).contains(['<', '>']), "{raw}");
+        }
+
+        let d = md("H<sub>2</sub>O, x<sup>2</sup><!-- c --> and <b>bold</b><br>line</sup>.\n");
+        let Node::Paragraph { spans } = &d.nodes[0] else { panic!() };
+        assert_eq!(super::super::output::spans_html(spans), "H<sub>2</sub>O, x<sup>2</sup> and <strong>bold</strong> line.");
+    }
+
+    #[test]
+    fn links_in_blocks_are_checked() {
+        let d = md("- [a](javascript:alert(1)) [b](https://example.com) [c](<java&Tab;script:x>) [d](other.md)\n");
+        let Node::Html { html, .. } = &d.nodes[0] else { panic!() };
+        assert!(html.contains("<li>a <a href=\"https://example.com\">b</a> c <a href=\"other.md\">d</a></li>"), "{html}");
+    }
+
+    #[test]
     fn math_and_links() {
         let d = md("Energy $E=mc^2$ in [docs](https://example.com).\n\n$$\nx^2\n$$\n");
         let Node::Paragraph { spans } = &d.nodes[0] else { panic!() };
@@ -470,7 +624,7 @@ mod tests {
 
     #[test]
     fn unsafe_image_paths_are_rejected() {
-        let missing = Path::new("missing-document-directory");
+        let dir = test_dir("unsafe-image");
         for url in [
             "//server/share/x.png",
             r"\\server\share\x.png",
@@ -486,12 +640,40 @@ mod tests {
             "%2E%2E/secret.png",
             "%2F%2Fserver/share/x.png",
             "%5C%5Cserver%5Cshare%5Cx.png",
+            "file://server/share/x.png",
+            "FILE:///C:/secret.png",
+            "\t//server/share/x.png",
+            "//server/share/a://b.png",
+            "x.png:stream",
+            "images/..",
         ] {
-            assert_eq!(local_image_path(missing, url), LocalImagePath::Rejected, "{url}");
+            assert_eq!(local_image_path(&dir, url), LocalImagePath::Rejected, "{url}");
         }
-        assert_eq!(local_image_path(missing, "https://example.com/x.png"), LocalImagePath::Passthrough);
-        assert_eq!(local_image_path(missing, "DATA:image/png;base64,eA=="), LocalImagePath::Passthrough);
+        assert_eq!(local_image_path(&dir, "https://example.com/x.png"), LocalImagePath::Passthrough);
+        assert_eq!(local_image_path(&dir, "DATA:image/png;base64,eA=="), LocalImagePath::Passthrough);
         assert_eq!(percent_decode_path("images/100%.png").as_deref(), Some("images/100%.png"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn documents_of_a_repository_share_its_images() {
+        let root = test_dir("repository-image");
+        let dir = root.join("project").join("reports");
+        std::fs::create_dir_all(&dir).unwrap();
+        let safe = |url: &str| matches!(local_image_path(&dir, url), LocalImagePath::Safe(_));
+        assert!(!safe("../figures/a.png"));
+        std::fs::create_dir_all(root.join("project/.git")).unwrap();
+        assert!(safe("../figures/a.png"));
+        assert!(safe("../figures/../figures/a.png"));
+        assert!(!safe("../../a.png"));
+        assert!(!safe("../../projects/a.png"));
+        assert!(!safe(".."));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_document_without_a_folder_is_in_the_current_one() {
+        assert!(matches!(local_image_path(Path::new(""), "a.png"), LocalImagePath::Safe(_)));
     }
 
     #[test]
@@ -519,19 +701,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn symlinked_image_cannot_escape_directory() {
-        use std::os::unix::fs::symlink;
+    fn linked_folders_are_not_followed() {
+        let root = test_dir("linked-image");
+        let (dir, outside) = (root.join("document"), root.join("outside"));
+        for d in [&dir, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let link = dir.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // (A junction, which needs no rights, unlike a symbolic link.)
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&outside).output().unwrap().status.success());
 
-        let root = test_dir("symlink-image");
-        let dir = root.join("document");
-        std::fs::create_dir_all(&dir).unwrap();
-        let outside = root.join("outside.png");
-        std::fs::write(&outside, b"not needed for path validation").unwrap();
-        symlink(&outside, dir.join("escape.png")).unwrap();
-
-        assert_eq!(local_image_path(&dir, "escape.png"), LocalImagePath::Rejected);
+        assert!(link.exists());
+        assert_eq!(local_image_path(&dir, "link/x.png"), LocalImagePath::Rejected);
+        assert!(matches!(local_image_path(&dir, "other/x.png"), LocalImagePath::Safe(_)));
+        // (The link itself goes first: nothing behind it is to be deleted.)
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
         let _ = std::fs::remove_dir_all(root);
     }
 

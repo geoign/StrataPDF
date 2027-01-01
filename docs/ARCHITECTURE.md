@@ -99,6 +99,12 @@ MuPDF の型（`mupdf::*`）を直接使うのは `strata-core` の中だけに�
 ページ番号の目印を押すと PDF 表示の該当ページへ戻る。WebView がキーボードを持っている間も
 主要なショートカットは JS 経由でアプリに届く。
 
+このページのスクリプトはアプリと通信できるので、文書の中身は動かない形にしてから HTML にする。
+Markdown に直接書かれた HTML は、文字を整えるだけのタグを属性なしで残し、ほかは文字として表示する
+（`markup.rs` の `safe_html`）。リンクは Web・メールと文書からの相対位置だけを残し（`output.rs` の
+`link_allowed`）、数式は変換結果が MathML だけのときに使う（`only_mathml`）。画像の読み取り範囲は
+`local_image_path` が決める。
+
 ウィンドウを出さない変換は `strata-app/src/convert.rs` にあり、`StrataPDF.exe --headless` で動く
 （`headless.rs` が egui を起動する前に分岐し、呼び出し元のコンソールに接続する）。GUI と同じく
 `Document::reflow` と `reflow::output` を呼ぶだけである。GUI の exe は Windows サブシステムで、

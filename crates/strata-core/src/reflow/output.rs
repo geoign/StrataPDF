@@ -36,6 +36,36 @@ pub(super) fn esc_html(s: &str) -> String {
     o
 }
 
+/// An address as a browser reads it: tabs and line breaks inside it do not count, nor do
+/// control characters and spaces around it ("java\tscript:" is a script).
+pub(super) fn browser_url(url: &str) -> String {
+    url.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect::<String>().trim_matches(|c| c <= ' ').to_string()
+}
+
+/// What an address (see [`browser_url`]) has before its first ":", in lower case; `None`
+/// for a relative one. "C:" of a Windows path counts as a scheme too.
+pub(super) fn url_scheme(url: &str) -> Option<String> {
+    let end = url.find([':', '/', '\\', '?', '#'])?;
+    url[end..].starts_with(':').then(|| url[..end].to_ascii_lowercase())
+}
+
+/// An address that leads to another computer without naming a scheme ("//server/share").
+/// A page opened from a file reads it as a Windows network path.
+pub(super) fn is_network_path(url: &str) -> bool {
+    url.starts_with(['/', '\\']) && url[1..].starts_with(['/', '\\'])
+}
+
+/// Whether a link of a document may become a link of the HTML: web and mail addresses,
+/// and places relative to the document. A "javascript:" link would run in the page of the
+/// text view, and a "file:" link makes Windows sign in to the server it names.
+pub(super) fn link_allowed(url: &str) -> bool {
+    let url = browser_url(url);
+    match url_scheme(&url) {
+        Some(s) => matches!(s.as_str(), "http" | "https" | "mailto" | "ftp" | "tel"),
+        None => !is_network_path(&url),
+    }
+}
+
 /// The relative address of an exported image for Markdown and HTML: `dir/id` with the
 /// characters that end or break a link destination percent-encoded (a file name with
 /// parentheses, "Krakatau (Indonesia)", cut the link at the first ")").
@@ -258,7 +288,7 @@ fn spans_html_in(spans: &[Span], vertical: bool) -> String {
         } else if s.style.sub {
             t = format!("<sub>{t}</sub>");
         }
-        if let Some(l) = &s.link {
+        if let Some(l) = s.link.as_ref().filter(|l| link_allowed(l)) {
             t = format!("<a href=\"{}\">{t}</a>", esc_html(l));
         }
         o.push_str(&t);
@@ -825,7 +855,28 @@ fn mathml(latex: &str, block: bool) -> Option<String> {
         static CONV: Option<LatexToMathML> = LatexToMathML::new(MathCoreConfig::default()).ok();
     }
     let display = if block { MathDisplay::Block } else { MathDisplay::Inline };
-    CONV.with(|c| c.as_ref()?.convert_with_local_state(latex, display).ok().map(|r| r.mathml))
+    CONV.with(|c| c.as_ref()?.convert_with_local_state(latex, display).ok().map(|r| r.mathml)).filter(|m| only_mathml(m))
+}
+
+/// Whether the converter's output holds nothing but MathML. math-core 0.8.2 copies the
+/// text of `\operatorname{...}` into it unescaped, so "\operatorname{<script>}" would put a
+/// live tag into the page; such a formula is shown as its source instead.
+fn only_mathml(html: &str) -> bool {
+    html.split('<').skip(1).all(|t| {
+        let Some((tag, _)) = t.split_once('>') else { return false };
+        let tag = tag.strip_prefix('/').unwrap_or(tag).trim_end_matches('/');
+        let (name, attrs) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+        // Every MathML element starts with "m" but these. ("marquee", "main", "map",
+        // "mark", "menu" and "meta" are HTML.)
+        let element = matches!(name, "semantics" | "annotation")
+            || (name.starts_with('m') && name.bytes().all(|b| b.is_ascii_lowercase()) && !matches!(name, "marquee" | "main" | "map" | "mark" | "menu" | "meta"));
+        let attrs = attrs.to_ascii_lowercase();
+        // "\ref" links to a place in the page.
+        if name == "a" {
+            return attrs.is_empty() || attrs.strip_prefix("href=\"#").and_then(|a| a.strip_suffix('"')).is_some_and(|a| !a.contains('"'));
+        }
+        element && !attrs.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '/')).any(|a| a.starts_with("on") || a.contains("href"))
+    })
 }
 
 #[cfg(test)]
@@ -834,6 +885,30 @@ mod tests {
 
     fn sp(text: &str, bold: bool, italic: bool) -> Span {
         Span { text: text.into(), style: super::super::Style { bold, italic, ..Default::default() }, link: None }
+    }
+
+    #[test]
+    fn links_that_run_or_sign_in_are_dropped() {
+        for l in ["https://example.com", "HTTP://example.com", "mailto:a@b.c", "other.md", "dir/a:b.md", "#page-3", "?q=a:b", "/top", ""] {
+            assert!(link_allowed(l), "{l}");
+        }
+        for l in ["javascript:alert(1)", "JavaScript:alert(1)", " \u{1}javascript:alert(1)", "java\tscript:alert(1)", "java\nscript:alert(1)", "vbscript:x", "data:text/html,x", "file://server/share", "//server/share", "\\\\server\\share", "/\t/server/share", "/\\server", "C:\\x.exe"] {
+            assert!(!link_allowed(l), "{l:?}");
+            let s = Span { text: "x".into(), style: Default::default(), link: Some(l.into()) };
+            assert_eq!(spans_html(&[s]), "x", "{l:?}");
+        }
+    }
+
+    #[test]
+    fn formulas_hold_only_mathml() {
+        for l in [r"\operatorname{<script>}", r"\operatorname{<img src=x onerror=alert(1)>}", r"\operatorname{<mi onclick=alert(1)>}", r"\operatorname{<mi/onclick=alert(1)>}", r"\operatorname{<svg/onload=alert(1)>}", r"\operatorname*{<a href=x>}", r"\operatorname{</math>}<"] {
+            for m in [latex_to_mathml(l), latex_to_mathml_inline(l)].into_iter().flatten() {
+                assert!(!m.contains("<script") && !m.contains("<img") && !m.contains("<svg") && !m.contains("<a ") && !m.contains("onclick"), "{l}: {m}");
+            }
+        }
+        for l in [r"a<b>c", r"\text{if <b> on href}", r"\operatorname{rank} A \leq \operatorname*{argmax}_x f", r"\begin{pmatrix}a & b\\ c & d\end{pmatrix}", r"\color{red}{x} \sqrt[3]{\frac{a}{b}} \overbrace{x}^{n}", r"\mathbf{x}\,\mathrm{km}"] {
+            assert!(latex_to_mathml(l).is_some_and(|m| m.starts_with("<math")), "{l}");
+        }
     }
 
     #[test]
