@@ -22,7 +22,7 @@ pub struct HtmlOptions<'a> {
     pub bilingual: Option<&'a std::collections::HashSet<usize>>,
 }
 
-fn esc_html(s: &str) -> String {
+pub(super) fn esc_html(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
