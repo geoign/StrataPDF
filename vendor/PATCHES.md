@@ -41,6 +41,14 @@ No mupdf-sys release carries MuPDF 1.28, which has the fixes below.
   a warning and what was decoded, as the flate filter does. Upstream (1.28.7, and master on
   2026-12-22) loops for ever there, so a cut-off PDF froze the program. When MuPDF is updated,
   check whether upstream has fixed it before the patch is dropped.
+- ea1db1b: `thirdparty/lcms2` (lcms2mt, from lcms2 2.16) gets upstream da6110b and e0641b1, the
+  fix of CVE-2026-41254 released in lcms2 2.19 and present in MuPDF 1.28.7: `CubeSize` checked
+  for an overflow after multiplying, so a colour table could be allocated too small and read far
+  past its end. MuPDF takes profiles of up to four channels, whose own tables cannot overflow,
+  but a floating-point tag (`D2Bx`) may widen them to five first, so a PDF reaches it all the
+  same. `crates/strata-core/tests/icc.rs` crashes without it.
+- lcms2 6a68601 (`ParseCube`, an overflow when reading a .cube file) does not apply: MuPDF
+  never reads such files.
 - CVE-2026-92413 (`pdf_open_filter`) does not apply: 1.27.2 cannot open external streams.
 - CVE-2026-25556 is already fixed in the packaged 1.27.2. CVE-2026-7233 (CFF font subsetting)
   is not, but StrataPDF never calls `pdf_subset_fonts`.

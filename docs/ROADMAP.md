@@ -60,6 +60,16 @@
 - 更新確認の通信に使う rustls・rustls-webpki・webpki-roots（emSign の中間証明書の不信任を含む）と url を修正版に上げた
 - 修正の前後で 255 ページの描画が一致することを確かめた
 
+## 脆弱性の修正（2027-01-01、未リリース）
+
+- MuPDF が内蔵する色変換ライブラリ lcms2mt に CVE-2026-41254 の修正（lcms2 2.19 と同じ変更）を移した。
+  細工した ICC プロファイルのある PDF を表示・変換すると、色の表の大きさの計算が 32 ビットを超えて小さくなり、
+  確保した範囲の外を読んで異常終了した。回帰テストは `crates/strata-core/tests/icc.rs`
+- Markdown のファイルに書かれたスクリプトがテキスト表示の中で動く問題と、画像のパスで Windows の認証情報や
+  文書の外の画像を読み出せる問題を直した（Codex Security の指摘）。数式とリンクから動く経路も塞いだ
+- リリースの前に、fork（github.com/geoign/mupdf-rs の `strata/v0.8.0-security`）を先に push する。
+  `Cargo.toml` が指す ea1db1b が GitHub に無いと、CI もほかの PC もビルドできない
+
 ## 脆弱性の修正（2026-12-25、v0.2.16）
 
 - MuPDF が内蔵する brotli に CVE-2026-111497 の修正（brotli 1.2.1 と同じ変更）を移した。細工した PDF の

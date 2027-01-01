@@ -29,6 +29,6 @@ debug = "line-tables-only"
 [patch.crates-io]
 mupdf = { path = "vendor/mupdf" }
 # MuPDF 1.27.2 with security fixes backported (CVE-2026-3308, CVE-2026-112036,
-# CVE-2026-111497);
+# CVE-2026-111497, CVE-2026-41254);
 # see vendor/PATCHES.md. Drop this once a mupdf-sys release carries MuPDF 1.28 or later.
-mupdf-sys = { git = "https://github.com/geoign/mupdf-rs", rev = "d6fae7ec83c60fb9bfdac3bbd053ffbad4afafc1" }
+mupdf-sys = { git = "https://github.com/geoign/mupdf-rs", rev = "ea1db1b15e47340fad6876e2451b04105cb8141e" }
