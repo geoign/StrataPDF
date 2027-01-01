@@ -7,7 +7,7 @@
 //! paragraphs with images become HTML blocks.
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
 
@@ -75,6 +75,19 @@ struct Builder {
     doc: ReflowDoc,
     len: usize,
     pages: u32,
+}
+
+enum ImageLoad {
+    Loaded(usize),
+    Passthrough,
+    Rejected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LocalImagePath {
+    Safe(PathBuf),
+    Passthrough,
+    Rejected,
 }
 
 impl Builder {
@@ -163,8 +176,9 @@ impl Builder {
             out.push(match e {
                 Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
                     let dest = match self.image(dir, dest_url) {
-                        Some(n) => CowStr::from(format!("strata-img:{n}")),
-                        None => dest_url.clone(),
+                        ImageLoad::Loaded(n) => CowStr::from(format!("strata-img:{n}")),
+                        ImageLoad::Passthrough => dest_url.clone(),
+                        ImageLoad::Rejected => CowStr::from(""),
                     };
                     Event::Start(Tag::Image { link_type: *link_type, dest_url: dest, title: title.clone(), id: id.clone() })
                 }
@@ -178,25 +192,97 @@ impl Builder {
         s
     }
 
-    /// Load a local image next to the file; `None` for URLs and unreadable files.
-    fn image(&mut self, dir: &Path, url: &str) -> Option<usize> {
-        if url.contains("://") || url.starts_with("data:") || url.starts_with('#') {
-            return None;
-        }
-        let rel = url.split(['#', '?']).next().unwrap_or(url).replace("%20", " ");
-        let path = dir.join(rel.trim_start_matches("./"));
-        let data = std::fs::read(&path).ok()?;
-        let img = image::load_from_memory(&data).ok()?;
+    /// Load a local image next to the file. URLs and unreadable files remain as
+    /// written; unsafe local paths are removed from the generated HTML.
+    fn image(&mut self, dir: &Path, url: &str) -> ImageLoad {
+        let path = match local_image_path(dir, url) {
+            LocalImagePath::Safe(path) => path,
+            LocalImagePath::Passthrough => return ImageLoad::Passthrough,
+            LocalImagePath::Rejected => return ImageLoad::Rejected,
+        };
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(_) => return ImageLoad::Passthrough,
+        };
+        let img = match image::load_from_memory(&data) {
+            Ok(img) => img,
+            Err(_) => return ImageLoad::Passthrough,
+        };
         let png = if data.starts_with(b"\x89PNG") {
             data
         } else {
             let mut v = Vec::new();
-            img.write_to(&mut std::io::Cursor::new(&mut v), image::ImageFormat::Png).ok()?;
+            if img.write_to(&mut std::io::Cursor::new(&mut v), image::ImageFormat::Png).is_err() {
+                return ImageLoad::Passthrough;
+            }
             v
         };
         let n = self.doc.images.len();
         self.doc.images.push(ReflowImage { id: format!("md{n}.png"), page: 0, bbox: Default::default(), width: img.width(), height: img.height(), png });
-        Some(n)
+        ImageLoad::Loaded(n)
+    }
+}
+
+/// Resolve an untrusted Markdown image destination without allowing it to
+/// escape the document directory or name a Windows network/device path.
+fn local_image_path(dir: &Path, url: &str) -> LocalImagePath {
+    if url.contains("://") || url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) || url.starts_with('#') {
+        return LocalImagePath::Passthrough;
+    }
+    let encoded = url.split(['#', '?']).next().unwrap_or(url);
+    let Some(rel) = percent_decode_path(encoded) else {
+        return LocalImagePath::Rejected;
+    };
+    if unsafe_local_path(&rel) {
+        return LocalImagePath::Rejected;
+    }
+    let Ok(base) = std::fs::canonicalize(dir) else {
+        return LocalImagePath::Passthrough;
+    };
+    let Ok(path) = std::fs::canonicalize(base.join(rel)) else {
+        return LocalImagePath::Passthrough;
+    };
+    if path == base || !path.starts_with(&base) {
+        return LocalImagePath::Rejected;
+    }
+    LocalImagePath::Safe(path)
+}
+
+fn unsafe_local_path(path: &str) -> bool {
+    path.is_empty()
+        || path.starts_with(['/', '\\'])
+        || path.contains('\0')
+        || path.split(['/', '\\']).any(|part| {
+            let bytes = part.as_bytes();
+            part == ".." || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        })
+        || Path::new(path).components().any(|part| matches!(part, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
+}
+
+fn percent_decode_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push((high << 4) | low);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -306,6 +392,13 @@ mod tests {
         build(Path::new("x.md"), s, MarkupKind::Markdown, 3)
     }
 
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("strata-markup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn headings_and_paragraphs_are_nodes() {
         let d = md("# Title\n\nSome **bold** and `code`,\nwrapped line.\n\n日本語の\n段落。\n");
@@ -341,6 +434,73 @@ mod tests {
         assert!(spans.iter().any(|s| s.link.as_deref() == Some("https://example.com")));
         let Node::Html { html, .. } = &d.nodes[1] else { panic!() };
         assert!(html.contains("<math"));
+    }
+
+    #[test]
+    fn unsafe_image_paths_are_rejected() {
+        let missing = Path::new("missing-document-directory");
+        for url in [
+            "//server/share/x.png",
+            r"\\server\share\x.png",
+            r"\\?\C:\secret.png",
+            "/secret.png",
+            r"\secret.png",
+            "../secret.png",
+            r"..\secret.png",
+            "images/../../secret.png",
+            "C:secret.png",
+            "C:/secret.png",
+            r"C:\secret.png",
+            "%2E%2E/secret.png",
+            "%2F%2Fserver/share/x.png",
+            "%5C%5Cserver%5Cshare%5Cx.png",
+        ] {
+            assert_eq!(local_image_path(missing, url), LocalImagePath::Rejected, "{url}");
+        }
+        assert_eq!(local_image_path(missing, "https://example.com/x.png"), LocalImagePath::Passthrough);
+        assert_eq!(local_image_path(missing, "DATA:image/png;base64,eA=="), LocalImagePath::Passthrough);
+        assert_eq!(percent_decode_path("images/100%.png").as_deref(), Some("images/100%.png"));
+    }
+
+    #[test]
+    fn rejected_image_paths_are_inert() {
+        let d = md("![probe](//attacker.example/share/probe.png)");
+        assert!(d.images.is_empty());
+        let Node::Html { html, .. } = &d.nodes[0] else { panic!() };
+        assert!(html.contains("src=\"\""));
+        assert!(!html.contains("attacker.example"));
+    }
+
+    #[test]
+    fn relative_image_paths_still_load() {
+        let dir = test_dir("relative-image");
+        let images = dir.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        std::fs::write(images.join("pixel one.png"), png).unwrap();
+
+        let d = build(&dir.join("document.md"), "![local](images/pixel%20one.png)", MarkupKind::Markdown, 1);
+        assert_eq!(d.images.len(), 1);
+        let Node::Html { html, .. } = &d.nodes[0] else { panic!() };
+        assert!(html.contains("src=\"strata-img:0\""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_image_cannot_escape_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = test_dir("symlink-image");
+        let dir = root.join("document");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = root.join("outside.png");
+        std::fs::write(&outside, b"not needed for path validation").unwrap();
+        symlink(&outside, dir.join("escape.png")).unwrap();
+
+        assert_eq!(local_image_path(&dir, "escape.png"), LocalImagePath::Rejected);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
