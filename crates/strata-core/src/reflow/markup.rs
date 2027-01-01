@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
 
-use super::output::{latex_to_mathml, latex_to_mathml_inline};
+use super::output::{esc_html, latex_to_mathml, latex_to_mathml_inline};
 use super::{Node, ReflowDoc, ReflowImage, Span, Style};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +160,9 @@ impl Builder {
                     i += 1;
                 }
                 Event::Html(h) | Event::InlineHtml(h) => {
-                    self.push(Node::Html { html: h.to_string(), md: h.to_string() }, range.start);
+                    // Markdown files are untrusted: keep raw markup visible without
+                    // allowing it to become active content in the generated page.
+                    self.push(Node::Html { html: esc_html(h), md: h.to_string() }, range.start);
                     i += 1;
                 }
                 _ => i += 1,
@@ -182,6 +184,7 @@ impl Builder {
                     };
                     Event::Start(Tag::Image { link_type: *link_type, dest_url: dest, title: title.clone(), id: id.clone() })
                 }
+                Event::Html(t) | Event::InlineHtml(t) => Event::Text(t.clone()),
                 Event::InlineMath(t) => Event::InlineHtml(math_html(t, false).into()),
                 Event::DisplayMath(t) => Event::InlineHtml(math_html(t, true).into()),
                 e => e.clone(),
@@ -328,6 +331,7 @@ fn inline(events: &[(Event, Range<usize>)]) -> Vec<Span> {
         let (text, mono, math, is_sup) = match e {
             Event::Text(t) => (t.to_string(), false, false, false),
             Event::Code(t) => (t.to_string(), true, false, false),
+            Event::Html(t) | Event::InlineHtml(t) => (t.to_string(), false, false, false),
             Event::InlineMath(t) | Event::DisplayMath(t) => (t.to_string(), false, true, false),
             Event::FootnoteReference(l) => (format!("[{l}]"), false, false, true),
             Event::SoftBreak | Event::HardBreak => {
@@ -424,6 +428,34 @@ mod tests {
         assert!(html[3].contains("<blockquote>"));
         let Node::Html { md, .. } = &d.nodes[0] else { panic!() };
         assert_eq!(md.trim(), "- a\n- b");
+    }
+
+    #[test]
+    fn raw_html_is_inert_in_every_markdown_context() {
+        let d = md(
+            "<script>window.ipc.postMessage('key:ctrl+w')</script>\n\n\
+             Text <img src=x onerror=alert(1)> tail.\n\n\
+             - **safe** [docs](https://example.com) <iframe src=https://example.com></iframe>\n",
+        );
+        let image_src = |im: &ReflowImage| im.id.clone();
+        let rendered = super::super::output::to_html(
+            &d,
+            &super::super::output::HtmlOptions {
+                theme: super::super::output::Theme::Auto,
+                page_markers: false,
+                image_src: &image_src,
+                extra_css: "",
+                bilingual: None,
+            },
+        );
+
+        assert!(rendered.contains("&lt;script&gt;window.ipc.postMessage('key:ctrl+w')&lt;/script&gt;"));
+        assert!(!rendered.contains("<script>window.ipc.postMessage('key:ctrl+w')</script>"));
+        assert!(rendered.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(!rendered.contains("<img src=x onerror=alert(1)>"));
+        assert!(rendered.contains("&lt;iframe src=https://example.com&gt;&lt;/iframe&gt;"));
+        assert!(rendered.contains("<strong>safe</strong>"));
+        assert!(rendered.contains("<a href=\"https://example.com\">docs</a>"));
     }
 
     #[test]
